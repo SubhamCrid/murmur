@@ -15,8 +15,8 @@ use flow_core::{
     UpdateJournal, UpdateStateSnapshot, UpdateStatus, WorkerManager, WorkerRequest,
     WorkerResponse, apply_boundary_spacing, check_and_advance_update_journal,
     commit_update_journal, current_version, download_update_binary, fetch_latest_manifest,
-    finalize_ai_output, find_ready_staged_update, is_valid_model_dir, match_app_rule,
-    needs_ai_refinement, pending_upgrade_previous_version, prepare_for_ai_refinement,
+    finalize_ai_output, find_ready_staged_update, is_manifest_critical_for, is_valid_model_dir,
+    match_app_rule, needs_ai_refinement, pending_upgrade_previous_version, prepare_for_ai_refinement,
     refine_transcript, spawn_apply_update, spawn_rollback_update, try_deterministic_command,
     unix_now_secs,
 };
@@ -396,16 +396,17 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        // Sync tray update menu label when background download finishes.
+        // Sync tray update menu label when update availability/download changes.
         {
             let mut rt = update_runtime.lock().unwrap();
             if rt.tray_dirty {
                 rt.tray_dirty = false;
                 if let Some(t) = tray.as_mut() {
-                    let ready_ver = (rt.snapshot.status == UpdateStatus::Downloaded)
-                        .then(|| rt.snapshot.available_version.as_deref())
-                        .flatten();
-                    t.set_update_ready(ready_ver, rt.snapshot.is_critical);
+                    t.sync_update_state(
+                        rt.snapshot.status,
+                        rt.snapshot.available_version.as_deref(),
+                        rt.snapshot.is_critical,
+                    );
                 }
             }
         }
@@ -1434,9 +1435,13 @@ fn trigger_background_update_check(
                         st.settings.skipped_update_version.clone()
                     };
 
+                    let effective_critical =
+                        is_manifest_critical_for(&manifest, current_version());
                     let is_newer = matches!((current, remote), (Some(c), Some(r)) if r > c)
                         && !journal.is_blacklisted(&manifest.version)
-                        && (manual || skipped.as_deref() != Some(manifest.version.as_str()));
+                        && (manual
+                            || effective_critical
+                            || skipped.as_deref() != Some(manifest.version.as_str()));
 
                     if !is_newer {
                         let mut rt = runtime.lock().unwrap();
@@ -1459,7 +1464,7 @@ fn trigger_background_update_check(
                         rt.snapshot.last_checked_unix = Some(checked_at);
                         rt.snapshot.available_version = Some(manifest.version.clone());
                         rt.snapshot.changelog = Some(manifest.changelog.clone());
-                        rt.snapshot.is_critical = manifest.is_critical;
+                        rt.snapshot.is_critical = effective_critical;
                         rt.snapshot.total_bytes = manifest.assets.exe.size_bytes;
                         rt.snapshot.release_url = Some(format!(
                             "https://github.com/SubhamCrid/murmur/releases/tag/{}",
@@ -1472,6 +1477,7 @@ fn trigger_background_update_check(
                         };
                         if !should_download {
                             rt.in_flight = false;
+                            rt.tray_dirty = effective_critical;
                             return;
                         }
                     }

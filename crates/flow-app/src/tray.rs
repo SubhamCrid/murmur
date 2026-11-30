@@ -35,8 +35,15 @@ pub struct TrayController {
     ram_warm: CheckMenuItem,
     pause_item: CheckMenuItem,
     update_item: MenuItem,
-    update_ready: bool,
+    update_action: TrayUpdateClickAction,
     quit_id: MenuId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayUpdateClickAction {
+    Check,
+    OpenDashboard,
+    Install,
 }
 
 impl TrayController {
@@ -126,25 +133,48 @@ impl TrayController {
             ram_warm,
             pause_item,
             update_item,
-            update_ready: false,
+            update_action: TrayUpdateClickAction::Check,
             quit_id,
         })
     }
 
-    pub fn set_update_ready(&mut self, version: Option<&str>, is_critical: bool) {
-        match version {
-            Some(v) => {
-                self.update_ready = true;
+    pub fn sync_update_state(
+        &mut self,
+        status: flow_core::UpdateStatus,
+        version: Option<&str>,
+        is_critical: bool,
+    ) {
+        let app_ver = flow_core::current_version();
+        match (status, version) {
+            (flow_core::UpdateStatus::Downloaded, Some(v)) => {
+                self.update_action = TrayUpdateClickAction::Install;
                 let label = if is_critical {
                     format!("Restart to Update (v{v} · Important)")
                 } else {
                     format!("Restart to Update (v{v})")
                 };
                 self.update_item.set_text(label);
+                let tip = if is_critical {
+                    format!("Murmur v{app_ver} — Important update v{v} ready to install")
+                } else {
+                    format!("Murmur v{app_ver} — Update v{v} ready to install")
+                };
+                let _ = self.tray.set_tooltip(Some(&tip));
             }
-            None => {
-                self.update_ready = false;
+            (flow_core::UpdateStatus::Available, Some(v)) if is_critical => {
+                self.update_action = TrayUpdateClickAction::OpenDashboard;
+                self.update_item
+                    .set_text(format!("Important Update Available (v{v})"));
+                let _ = self.tray.set_tooltip(Some(&format!(
+                    "Murmur v{app_ver} — Important update v{v} available"
+                )));
+            }
+            _ => {
+                self.update_action = TrayUpdateClickAction::Check;
                 self.update_item.set_text("Check for Updates...");
+                let _ = self
+                    .tray
+                    .set_tooltip(Some(&format!("Murmur v{app_ver} — Local Voice Dictation")));
             }
         }
     }
@@ -196,10 +226,10 @@ impl TrayController {
             } else if ev.id == *self.pause_item.id() {
                 actions.push(TrayAction::TogglePause);
             } else if ev.id == *self.update_item.id() {
-                actions.push(if self.update_ready {
-                    TrayAction::InstallUpdate
-                } else {
-                    TrayAction::CheckForUpdates
+                actions.push(match self.update_action {
+                    TrayUpdateClickAction::Install => TrayAction::InstallUpdate,
+                    TrayUpdateClickAction::OpenDashboard => TrayAction::OpenDashboard,
+                    TrayUpdateClickAction::Check => TrayAction::CheckForUpdates,
                 });
             }
         }

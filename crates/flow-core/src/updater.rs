@@ -121,9 +121,23 @@ pub struct ReleaseManifest {
     pub published_at: String,
     pub min_supported_version: String,
     pub is_critical: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_critical_version: Option<String>,
     pub changelog: String,
     pub assets: ReleaseAssets,
     pub signature: String,
+}
+
+pub fn is_manifest_critical_for(manifest: &ReleaseManifest, current_ver: &str) -> bool {
+    if manifest.is_critical {
+        return true;
+    }
+    if let Some(crit_str) = manifest.last_critical_version.as_deref()
+        && let (Ok(cur), Ok(crit)) = (SemVer::parse(current_ver), SemVer::parse(crit_str))
+    {
+        return cur < crit;
+    }
+    false
 }
 
 pub fn canonical_signing_payload(manifest: &ReleaseManifest) -> String {
@@ -135,6 +149,7 @@ pub fn canonical_signing_payload(manifest: &ReleaseManifest) -> String {
          published_at={}\n\
          min_supported_version={}\n\
          is_critical={}\n\
+         last_critical_version={}\n\
          exe={}:{}:{}\n\
          zip={}:{}:{}\n\
          setup={}:{}:{}",
@@ -143,6 +158,7 @@ pub fn canonical_signing_payload(manifest: &ReleaseManifest) -> String {
         manifest.published_at,
         manifest.min_supported_version,
         manifest.is_critical,
+        manifest.last_critical_version.as_deref().unwrap_or(""),
         manifest.assets.exe.file_name,
         manifest.assets.exe.size_bytes,
         manifest.assets.exe.sha256.to_ascii_lowercase(),
@@ -578,6 +594,9 @@ fn fetch_and_verify_manifest_url(url: &str, pubkey_hex: &str) -> Result<ReleaseM
 
     verify_manifest_signature(&manifest, pubkey_hex)?;
     SemVer::parse(&manifest.version)?;
+    if let Some(crit) = manifest.last_critical_version.as_deref() {
+        SemVer::parse(crit)?;
+    }
     Ok(manifest)
 }
 
@@ -1456,6 +1475,7 @@ mod tests {
             published_at: "2026-11-30T12:00:00Z".into(),
             min_supported_version: "0.1.0".into(),
             is_critical: false,
+            last_critical_version: None,
             changelog: "Bug fixes".into(),
             assets: ReleaseAssets {
                 exe: ReleaseAsset {
@@ -1512,7 +1532,48 @@ mod tests {
             "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".into();
         assert!(verify_manifest_signature(&tampered_hash, &pk_hex).is_err());
 
+        let mut critical_manifest = sample_manifest();
+        critical_manifest.is_critical = true;
+        let crit_sig = sk.sign(canonical_signing_payload(&critical_manifest).as_bytes());
+        critical_manifest.signature = hex_encode(&crit_sig.to_bytes());
+        assert!(verify_manifest_signature(&critical_manifest, &pk_hex).is_ok());
+
+        let mut tampered_critical = critical_manifest.clone();
+        tampered_critical.is_critical = false;
+        assert!(verify_manifest_signature(&tampered_critical, &pk_hex).is_err());
+
+        let mut carried_manifest = sample_manifest();
+        carried_manifest.version = "0.1.3".into();
+        carried_manifest.is_critical = false;
+        carried_manifest.last_critical_version = Some("0.1.2".into());
+        let carried_sig = sk.sign(canonical_signing_payload(&carried_manifest).as_bytes());
+        carried_manifest.signature = hex_encode(&carried_sig.to_bytes());
+        assert!(verify_manifest_signature(&carried_manifest, &pk_hex).is_ok());
+
+        let mut tampered_last_crit = carried_manifest.clone();
+        tampered_last_crit.last_critical_version = Some("0.1.1".into());
+        assert!(verify_manifest_signature(&tampered_last_crit, &pk_hex).is_err());
+
         assert!(verify_manifest_signature(&manifest, RELEASE_SIGNING_PUBKEY_HEX).is_err());
+    }
+
+    #[test]
+    fn last_critical_version_alerts_only_older_clients() {
+        let mut m = sample_manifest();
+        m.version = "0.1.3".into();
+        m.is_critical = false;
+        m.last_critical_version = Some("0.1.2".into());
+
+        assert!(is_manifest_critical_for(&m, "0.1.1"));
+        assert!(!is_manifest_critical_for(&m, "0.1.2"));
+        assert!(!is_manifest_critical_for(&m, "0.1.3"));
+
+        m.is_critical = true;
+        assert!(is_manifest_critical_for(&m, "0.1.2"));
+
+        m.is_critical = false;
+        m.last_critical_version = None;
+        assert!(!is_manifest_critical_for(&m, "0.1.1"));
     }
 
     #[test]

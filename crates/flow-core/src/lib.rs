@@ -35,9 +35,10 @@ pub use updater::{
     UpdateStatus, canonical_signing_payload, check_and_advance_update_journal,
     check_target_dir_writable, commit_update_journal, current_version, detect_install_mode,
     download_update_binary, fetch_latest_manifest, find_ready_staged_update, installed_dir,
-    pending_upgrade_previous_version, run_apply_update_cli, run_rollback_update_cli,
-    sha256_file, spawn_apply_update, spawn_rollback_update, staged_binary_path,
-    sync_installed_registry_metadata, unix_now_secs, updates_dir, verify_manifest_signature,
+    is_manifest_critical_for, pending_upgrade_previous_version, run_apply_update_cli,
+    run_rollback_update_cli, sha256_file, spawn_apply_update, spawn_rollback_update,
+    staged_binary_path, sync_installed_registry_metadata, unix_now_secs, updates_dir,
+    verify_manifest_signature,
 };
 pub use updater_pubkey::RELEASE_SIGNING_PUBKEY_HEX;
 pub use worker_proto::{WorkerError, WorkerManager, WorkerRequest, WorkerResponse};

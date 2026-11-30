@@ -16,8 +16,8 @@ use flow_core::{
     DictionaryEntry, DownloadProgress, HistoryEntry, HistoryStats, InstallOutcome, IpcRequest,
     IpcResponse, NoteEntry, RamPolicy, RefinerMode, RelaunchMode, SemVer, SnippetEntry, Storage,
     TonePreset, UiTheme, UpdateStateSnapshot, UpdateStatus, current_version, detect_install_mode,
-    download_update_binary, fetch_latest_manifest, install_catalog_target, is_valid_model_dir,
-    scan_llm_models, spawn_apply_update, speech_display_name, speech_est_active_ram_mb,
+    download_update_binary, fetch_latest_manifest, install_catalog_target,
+    is_manifest_critical_for, is_valid_model_dir, scan_llm_models, spawn_apply_update, speech_display_name, speech_est_active_ram_mb,
     speech_est_disk_mb, speech_fits_300mb_budget, speech_tagline, total_local_assets_disk_mb,
     uninstall_catalog_target, writable_storage_root,
 };
@@ -2776,7 +2776,7 @@ impl MurmurHub {
                         if matches!((cur, rem), (Some(c), Some(r)) if r > c) {
                             snap.available_version = Some(manifest.version.clone());
                             snap.changelog = Some(manifest.changelog.clone());
-                            snap.is_critical = manifest.is_critical;
+                            snap.is_critical = is_manifest_critical_for(&manifest, current_version());
                             snap.total_bytes = manifest.assets.exe.size_bytes;
                             if auto_dl {
                                 snap.status = UpdateStatus::Downloading;
@@ -2898,10 +2898,16 @@ impl MurmurHub {
                     self.update_state.percent,
                     self.update_state.speed_mbps
                 ),
-                UpdateStatus::Downloaded => format!(
-                    "v{} is ready and will apply automatically on next launch.",
-                    self.update_state.available_version.as_deref().unwrap_or("")
-                ),
+                UpdateStatus::Downloaded => {
+                    let ver = self.update_state.available_version.as_deref().unwrap_or("");
+                    if self.update_state.is_critical {
+                        format!(
+                            "Important update v{ver} is ready — restart when convenient, or it will apply on next launch."
+                        )
+                    } else {
+                        format!("v{ver} is ready and will apply automatically on next launch.")
+                    }
+                }
                 UpdateStatus::Installing => "Applying update and restarting...".to_string(),
                 UpdateStatus::RolledBack => format!(
                     "Automatically rolled back from broken v{} to keep Murmur stable.",
@@ -2913,9 +2919,13 @@ impl MurmurHub {
                 ),
             };
             let status_col = match self.update_state.status {
+                UpdateStatus::Available | UpdateStatus::Downloaded
+                    if self.update_state.is_critical =>
+                {
+                    p.accent
+                }
                 UpdateStatus::Downloaded | UpdateStatus::UpToDate => p.mint,
                 UpdateStatus::Error | UpdateStatus::RolledBack => p.danger,
-                UpdateStatus::Available if self.update_state.is_critical => p.accent,
                 _ => p.text_secondary,
             };
             ui.label(RichText::new(status_line).size(12.5).color(status_col));

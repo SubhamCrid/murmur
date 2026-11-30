@@ -57,27 +57,26 @@ cargo build --release
 
 ## Versioning, Packaging & Releasing
 
-Murmur uses an orphan `releases` branch (`windows/latest.json`) + GitHub Releases (`windows-vX.Y.Z`) with Ed25519-signed manifests and Chrome-style silent background updates:
+Murmur hosts signed manifests on an orphan `releases` branch (`windows/latest.json`) and binary assets on GitHub Releases (`windows-vX.Y.Z`). Copy `.env.example` to `.env` with `GITHUB_TOKEN` (or run `gh auth login`) before releasing.
 
+**Step-by-step (bump, build, then release):**
 ```powershell
-cargo keygen                              # One-time: generate Ed25519 release keypair
-cargo bump patch --commit                 # Bump [workspace.package] version, sync Cargo.lock & commit
-cargo build-release                       # Clippy + tests + locked release build + dist/vX.Y.Z/
-cargo release --dry-run                   # Verify artifacts, Ed25519 signature, and git/tag state
-cargo release --bump patch --commit --build --notes "..."
-                                          # Full one-command bump, build, sign & publish
-cargo verify-cdn                          # Check Raw GitHub, jsDelivr CDN, and manifest signatures
-cargo purge-cdn                           # Purge jsDelivr CDN cache (@releases)
+cargo bump patch --commit                 # Bump version, sync Cargo.lock, commit to main
+cargo build-release                       # Run clippy + tests, build --locked binaries into dist/
+cargo release --notes "Release summary"   # Tag, upload GitHub Release, update `releases` & verify CDN
 ```
 
-Copy `.env.example` to `.env` and set `GITHUB_TOKEN` (or run `gh auth login`) before running `cargo release`.
+**Or in one command (from a clean `main`):**
+```powershell
+cargo release --bump patch --commit --build --notes "Release summary"
+```
 
 ## Documentation
 
-See [`docs/`](docs/README.md) for the complete command reference:
-- [App CLI, Installer & Model Setup Commands](docs/cli-commands.md)
-- [Versioning, Build & Release Commands](docs/release-commands.md)
-- [Hotkeys, Floating Bar & Voice Commands](docs/voice-and-controls.md)
+See [documentation/](documentation/README.md) for the complete reference:
+- [CLI, Installer & Setup Commands](documentation/cli-commands.md)
+- [Versioning, Building & Releasing](documentation/release-commands.md)
+- [Hotkeys, Floating Bar & Voice Commands](documentation/voice-and-controls.md)
 
 ## Development
 

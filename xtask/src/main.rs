@@ -658,12 +658,17 @@ fn cmd_release(args: &[String]) -> Result<()> {
     let zip_asset = make_asset(&tag_name, &zip_name, &zip_path)?;
     let setup_asset = make_asset(&tag_name, &setup_name, &setup_path)?;
 
+    let prev_manifest = read_previous_releases_manifest(&root, !dry_run && !no_push);
+    let last_critical_version =
+        compute_last_critical_version(&version, critical, prev_manifest.as_ref());
+
     let mut manifest = ReleaseManifest {
         version: version.clone(),
         tag: tag_name.clone(),
         published_at: published_at.clone(),
         min_supported_version: "0.1.0".to_string(),
         is_critical: critical,
+        last_critical_version,
         changelog: changelog.clone(),
         assets: ReleaseAssets {
             exe: exe_asset,
@@ -816,6 +821,45 @@ fn resolve_changelog(args: &[String], version: &str) -> Result<String> {
     Ok(format!(
         "### Murmur v{version}\n- Performance, accuracy, and reliability improvements"
     ))
+}
+
+fn read_previous_releases_manifest(root: &Path, fetch_remote: bool) -> Option<ReleaseManifest> {
+    if fetch_remote {
+        let _ = Command::new("git")
+            .args(["fetch", "origin", RELEASES_BRANCH])
+            .current_dir(root)
+            .output();
+    }
+    for spec in [
+        format!("origin/{RELEASES_BRANCH}:windows/latest.json"),
+        format!("{RELEASES_BRANCH}:windows/latest.json"),
+    ] {
+        if let Some(raw) = git_output(root, &["show", &spec])
+            && let Ok(parsed) = serde_json::from_str::<ReleaseManifest>(&raw)
+        {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+fn compute_last_critical_version(
+    version: &str,
+    critical: bool,
+    prev: Option<&ReleaseManifest>,
+) -> Option<String> {
+    if critical {
+        return Some(version.to_string());
+    }
+    let prev = prev?;
+    let current_sv = SemVer::parse(version).ok()?;
+    let candidate = if prev.is_critical && prev.version != version {
+        Some(prev.version.clone())
+    } else {
+        prev.last_critical_version.clone()
+    }?;
+    let cand_sv = SemVer::parse(&candidate).ok()?;
+    (cand_sv < current_sv).then_some(candidate)
 }
 
 fn publish_manifest_to_releases_branch(
@@ -1288,6 +1332,7 @@ mod tests {
             published_at: "2026-11-30T00:00:00Z".into(),
             min_supported_version: "0.1.0".into(),
             is_critical: false,
+            last_critical_version: None,
             changelog: "notes".into(),
             assets: ReleaseAssets {
                 exe: ReleaseAsset {
@@ -1328,5 +1373,63 @@ mod tests {
         assert!(latest.contains("0.2.0"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn last_critical_version_propagates_without_leaking_is_critical() {
+        let base = ReleaseManifest {
+            version: "0.1.2".into(),
+            tag: "windows-v0.1.2".into(),
+            published_at: "2026-11-30T00:00:00Z".into(),
+            min_supported_version: "0.1.0".into(),
+            is_critical: true,
+            last_critical_version: Some("0.1.2".into()),
+            changelog: "crit".into(),
+            assets: ReleaseAssets {
+                exe: ReleaseAsset {
+                    file_name: "e".into(),
+                    download_url: "u".into(),
+                    size_bytes: 1,
+                    sha256: "a".repeat(64),
+                },
+                zip: ReleaseAsset {
+                    file_name: "z".into(),
+                    download_url: "u".into(),
+                    size_bytes: 1,
+                    sha256: "b".repeat(64),
+                },
+                setup: ReleaseAsset {
+                    file_name: "s".into(),
+                    download_url: "u".into(),
+                    size_bytes: 1,
+                    sha256: "c".repeat(64),
+                },
+            },
+            signature: "d".repeat(128),
+        };
+
+        // Non-critical v0.1.3 after critical v0.1.2 carries lastCriticalVersion="0.1.2"
+        assert_eq!(
+            compute_last_critical_version("0.1.3", false, Some(&base)),
+            Some("0.1.2".to_string())
+        );
+
+        // Non-critical v0.1.4 after non-critical v0.1.3 still keeps "0.1.2"
+        let mut v013 = base.clone();
+        v013.version = "0.1.3".into();
+        v013.is_critical = false;
+        assert_eq!(
+            compute_last_critical_version("0.1.4", false, Some(&v013)),
+            Some("0.1.2".to_string())
+        );
+
+        // --force re-releasing v0.1.2 without --critical clears critical mark for v0.1.2
+        assert_eq!(compute_last_critical_version("0.1.2", false, Some(&base)), None);
+
+        // Critical release always sets lastCriticalVersion to itself
+        assert_eq!(
+            compute_last_critical_version("0.1.4", true, Some(&v013)),
+            Some("0.1.4".to_string())
+        );
     }
 }

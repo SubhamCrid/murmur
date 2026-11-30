@@ -173,12 +173,13 @@ fn handle_cli_command(args: &[String]) -> bool {
                 let remote = flow_core::SemVer::parse(&manifest.version)
                     .expect("verified manifest version");
                 if remote > current {
+                    let important = flow_core::is_manifest_critical_for(&manifest, flow_core::current_version());
                     println!(
                         "Update available: v{} -> v{} ({:.1} MB){}",
                         current,
                         remote,
                         manifest.assets.exe.size_bytes as f64 / (1024.0 * 1024.0),
-                        if manifest.is_critical { " [IMPORTANT]" } else { "" }
+                        if important { " [IMPORTANT]" } else { "" }
                     );
                     if !manifest.changelog.trim().is_empty() {
                         println!("\n{}", manifest.changelog.trim());
