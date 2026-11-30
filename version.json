@@ -1,11 +1,11 @@
 {
-  "updatedAt": "2026-11-30T15:33:07Z",
+  "updatedAt": "2026-11-30T16:17:20Z",
   "windows": {
-    "version": "0.1.0",
-    "tag": "windows-v0.1.0",
-    "publishedAt": "2026-11-30T15:33:07Z",
+    "version": "0.1.1",
+    "tag": "windows-v0.1.1",
+    "publishedAt": "2026-11-30T16:17:20Z",
     "manifestUrl": "https://raw.githubusercontent.com/SubhamCrid/murmur/releases/windows/latest.json",
-    "setupUrl": "https://github.com/SubhamCrid/murmur/releases/download/windows-v0.1.0/Murmur-Setup-v0.1.0.exe",
-    "exeUrl": "https://github.com/SubhamCrid/murmur/releases/download/windows-v0.1.0/Murmur-v0.1.0-win64.exe"
+    "setupUrl": "https://github.com/SubhamCrid/murmur/releases/download/windows-v0.1.1/Murmur-Setup-v0.1.1.exe",
+    "exeUrl": "https://github.com/SubhamCrid/murmur/releases/download/windows-v0.1.1/Murmur-v0.1.1-win64.exe"
   }
 }
