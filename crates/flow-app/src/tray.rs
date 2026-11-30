@@ -1,7 +1,7 @@
 use flow_core::{BarVisibility, DictationMode, RamPolicy};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayVisualState {
@@ -204,6 +204,22 @@ impl TrayController {
 
     pub fn poll_actions(&self) -> Vec<TrayAction> {
         let mut actions = Vec::new();
+        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+            match ev {
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+                | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    actions.push(TrayAction::OpenDashboard);
+                }
+                _ => {}
+            }
+        }
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
             if ev.id == self.open_id {
                 actions.push(TrayAction::OpenDashboard);

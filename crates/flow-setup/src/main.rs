@@ -12,7 +12,7 @@ use flow_core::pipe_win::send_ipc_request;
 use flow_core::updater::{
     acquire_update_mutex, atomic_swap_binary, wait_for_target_processes_exit,
 };
-use flow_core::{IpcRequest, current_version, installed_dir};
+use flow_core::{IpcRequest, Storage, current_version, installed_dir};
 
 #[cfg(has_embedded_payload)]
 const PAYLOAD_EXE: &[u8] = include_bytes!(env!("MURMUR_EMBED_EXE_PATH"));
@@ -26,10 +26,18 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let silent = args.iter().any(|a| a == "--silent" || a == "/S");
     let no_launch = args.iter().any(|a| a == "--no-launch");
+    let no_startup = args.iter().any(|a| a == "--no-startup");
     let desktop_shortcut = args.iter().any(|a| a == "--desktop-shortcut");
+    let silent_preset = arg_value(&args, "--preset").unwrap_or_else(|| "full".to_string());
 
     if silent {
-        if let Err(e) = perform_install(desktop_shortcut, !no_launch, |_| {}) {
+        if let Err(e) = perform_install(
+            desktop_shortcut,
+            !no_startup,
+            !no_launch,
+            Some(&silent_preset),
+            |_| {},
+        ) {
             eprintln!("Murmur Setup failed: {e}");
             std::process::exit(1);
         }
@@ -59,6 +67,7 @@ enum InstallMessage {
 
 struct SetupApp {
     desktop_shortcut: bool,
+    launch_at_startup: bool,
     launch_after: bool,
     installing: bool,
     status_text: String,
@@ -71,6 +80,7 @@ impl SetupApp {
     fn new() -> Self {
         Self {
             desktop_shortcut: false,
+            launch_at_startup: true,
             launch_after: true,
             installing: false,
             status_text: format!(
@@ -92,12 +102,13 @@ impl SetupApp {
         self.error_text = None;
         self.status_text = "Preparing installation...".to_string();
         let desktop_shortcut = self.desktop_shortcut;
+        let launch_at_startup = self.launch_at_startup;
         let launch_after = self.launch_after;
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
 
         std::thread::spawn(move || {
-            let res = perform_install(desktop_shortcut, launch_after, |msg| {
+            let res = perform_install(desktop_shortcut, launch_at_startup, launch_after, None, |msg| {
                 let _ = tx.send(InstallMessage::Progress(msg.to_string()));
             });
             let _ = tx.send(InstallMessage::Done(res));
@@ -115,6 +126,9 @@ impl eframe::App for SetupApp {
                         self.installing = false;
                         self.finished_ok = Some(path);
                         self.status_text = "Murmur installed successfully.".to_string();
+                        if self.launch_after {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
                     }
                     InstallMessage::Done(Err(e)) => {
                         self.installing = false;
@@ -164,10 +178,11 @@ impl eframe::App for SetupApp {
                 }
 
                 if self.finished_ok.is_none() {
-                    ui.add_space(14.0);
+                    ui.add_space(12.0);
                     ui.add_enabled_ui(!self.installing, |ui| {
+                        ui.checkbox(&mut self.launch_at_startup, "Launch Murmur at Windows sign-in");
                         ui.checkbox(&mut self.desktop_shortcut, "Create Desktop shortcut");
-                        ui.checkbox(&mut self.launch_after, "Launch Murmur when finished");
+                        ui.checkbox(&mut self.launch_after, "Open Murmur when finished");
                     });
                 }
 
@@ -195,7 +210,9 @@ impl eframe::App for SetupApp {
 
 fn perform_install<F>(
     desktop_shortcut: bool,
+    launch_at_startup: bool,
     launch_after: bool,
+    silent_preset: Option<&str>,
     mut on_progress: F,
 ) -> Result<PathBuf, String>
 where
@@ -254,6 +271,33 @@ where
     }
 
     register_uninstall_entry(&install_dir, &target_exe, current_version(), PAYLOAD_EXE.len());
+    sync_startup_registry(&target_exe, launch_at_startup);
+
+    if let Ok(db) = Storage::open(&Storage::default_db_path()) {
+        let mut settings = db.load_settings().unwrap_or_default();
+        settings.launch_at_startup = launch_at_startup;
+        let _ = db.save_settings(&settings);
+    }
+
+    if let Some(preset) = silent_preset
+        && !preset.eq_ignore_ascii_case("none")
+        && !preset.eq_ignore_ascii_case("skip")
+    {
+        on_progress(&format!("Installing '{preset}' model bundle..."));
+        let mut cmd = Command::new(&target_exe);
+        cmd.arg("--install-preset").arg(preset);
+        if !launch_at_startup {
+            cmd.arg("--no-startup");
+        }
+        let status = cmd
+            .status()
+            .map_err(|e| format!("failed to run preset installer: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "model preset '{preset}' installation exited with status {status}"
+            ));
+        }
+    }
 
     if launch_after {
         on_progress("Launching Murmur...");
@@ -263,8 +307,47 @@ where
     Ok(target_exe)
 }
 
+fn arg_value(args: &[String], flag: &str) -> Option<String> {
+    if let Some(eq) = args.iter().find_map(|a| a.strip_prefix(&format!("{flag}="))) {
+        return Some(eq.to_string());
+    }
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+#[cfg(target_os = "windows")]
+fn sync_startup_registry(target_exe: &Path, enabled: bool) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    if enabled {
+        let _ = Command::new("reg.exe")
+            .args([
+                "add",
+                key,
+                "/v",
+                "Murmur",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &format!("\"{}\" --background", target_exe.display()),
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    } else {
+        let _ = Command::new("reg.exe")
+            .args(["delete", key, "/v", "Murmur", "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn sync_startup_registry(_target_exe: &Path, _enabled: bool) {}
+
 fn launch_installed_murmur(target_exe: &Path) {
     let mut daemon_cmd = Command::new(target_exe);
+    daemon_cmd.arg("--background");
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -272,7 +355,7 @@ fn launch_installed_murmur(target_exe: &Path) {
     }
     let _ = daemon_cmd.spawn();
 
-    std::thread::sleep(Duration::from_millis(250));
+    let _ = flow_core::pipe_win::wait_for_daemon_ready(Duration::from_millis(800));
 
     let mut ui_cmd = Command::new(target_exe);
     ui_cmd.arg("--ui");

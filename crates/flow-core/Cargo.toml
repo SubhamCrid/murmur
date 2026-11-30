@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+audio-capture = { path = "../audio-capture" }
 moonshine-ffi = { path = "../moonshine-ffi" }
 os-bridge = { path = "../os-bridge" }
 anyhow.workspace = true

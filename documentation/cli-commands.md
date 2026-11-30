@@ -4,12 +4,14 @@
 
 | Command | Purpose |
 | :--- | :--- |
-| `murmur.exe` | Starts the background daemon (or opens `--ui` if already running). Applies any staged update first. |
-| `murmur.exe --ui` | Opens the dashboard and settings window. |
+| `murmur.exe` | Starts the background daemon + brief ready notice (or Onboarding on first run; focuses/opens Dashboard if already running). Applies any staged update first. |
+| `murmur.exe --background` | Starts or keeps the background daemon only (used at Windows sign-in; never opens the Dashboard window). |
+| `murmur.exe --ui` | Opens or focuses the single Dashboard & Settings window (auto-starts the background daemon if offline). |
 | `murmur.exe --status` | Prints daemon state, STT/AI worker state, memory usage (MB), and any staged update. |
 | `murmur.exe --version` / `-V` | Prints version, short git SHA, and build date. |
 | `murmur.exe --check-update` | Checks the Ed25519-signed `windows/latest.json` manifest for a newer release. |
 | `murmur.exe --update` | Downloads, verifies, and applies an available update atomically. |
+| `murmur.exe --install-preset <full\|speech\|tiny\|none>` | Installs a starter model/runtime bundle headlessly (`full` = Small Speech + Local AI) and marks onboarding complete. |
 | `murmur.exe --quit` | Stops the daemon cleanly. Applies any staged update silently without relaunching. |
 | `murmur.exe --uninstall` | Removes `%LOCALAPPDATA%\Programs\Murmur`, shortcuts, and registry entries (keeps user data). |
 | `murmur.exe --uninstall --purge-data` | Full uninstall including `%LOCALAPPDATA%\Murmur` (database, models, update state). |
@@ -36,7 +38,9 @@ Per-user installer targeting `%LOCALAPPDATA%\Programs\Murmur\murmur.exe` (keeps 
 | Flag | Purpose |
 | :--- | :--- |
 | *(no flags)* | Interactive installer UI. |
-| `--silent` / `/S` | Unattended installation with Start Menu shortcut and uninstall registration. |
+| `--silent` / `/S` | Unattended installation with Start Menu shortcut, startup enabled, and uninstall registration. |
+| `--preset <full\|speech\|tiny\|none>` | Model bundle to provision during silent install (default: `full`). |
+| `--no-startup` | Disables **Launch at Windows sign-in** during silent install. |
 | `--no-launch` | Do not start Murmur after silent install. |
 | `--desktop-shortcut` | Create a Desktop shortcut during silent install. |
 

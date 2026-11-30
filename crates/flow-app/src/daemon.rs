@@ -15,8 +15,8 @@ use flow_core::{
     UpdateJournal, UpdateStateSnapshot, UpdateStatus, WorkerManager, WorkerRequest,
     WorkerResponse, apply_boundary_spacing, check_and_advance_update_journal,
     commit_update_journal, current_version, download_update_binary, fetch_latest_manifest,
-    finalize_ai_output, find_ready_staged_update, is_manifest_critical_for, is_valid_model_dir,
-    match_app_rule, needs_ai_refinement, pending_upgrade_previous_version, prepare_for_ai_refinement,
+    finalize_ai_output, find_ready_staged_update, is_manifest_critical_for,
+    is_moonshine_runtime_installed, is_valid_model_dir, match_app_rule, needs_ai_refinement, pending_upgrade_previous_version, prepare_for_ai_refinement,
     refine_transcript, spawn_apply_update, spawn_rollback_update, try_deterministic_command,
     unix_now_secs,
 };
@@ -87,14 +87,32 @@ struct SharedDaemonState {
     settings_dirty: bool,
     bar_snoozed_until: Option<Instant>,
     quit_requested: bool,
+    hotkey_error: Option<String>,
     update_runtime: Arc<Mutex<UpdateRuntime>>,
 }
 
-pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
-    if matches!(send_ipc_request(&IpcRequest::Ping), Ok(IpcResponse::Ok)) {
-        launch_ui_process();
-        return Ok(());
+pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let mut daemon_lock = flow_core::pipe_win::try_acquire_named_mutex(
+        flow_core::pipe_win::DAEMON_LOCK_NAME,
+    )?;
+    if daemon_lock.is_none() {
+        if !background_only && matches!(send_ipc_request(&IpcRequest::Ping), Ok(IpcResponse::Ok)) {
+            launch_ui_process();
+            return Ok(());
+        }
+        // Another daemon instance is either shutting down or still initializing.
+        daemon_lock = flow_core::pipe_win::wait_and_acquire_named_mutex(
+            flow_core::pipe_win::DAEMON_LOCK_NAME,
+            Duration::from_secs(4),
+        )?;
+        if daemon_lock.is_none() {
+            if !background_only {
+                launch_ui_process();
+            }
+            return Ok(());
+        }
     }
+    let _daemon_lock = daemon_lock;
 
     if crate::maybe_apply_staged_update_on_launch(false) {
         return Ok(());
@@ -136,6 +154,18 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     }
     sync_windows_startup(settings.launch_at_startup);
 
+    let (hk_tx, hk_rx) = std::sync::mpsc::channel::<HotkeyEvent>();
+    let (hotkey_mgr, hotkey_error) = match WindowsHotkeyManager::start(
+        settings.hotkey.clone(),
+        Some(settings.command_hotkey.clone()),
+        hk_tx,
+    ) {
+        Ok(mgr) => (Some(mgr), None),
+        Err(e) => {
+            tracing::warn!(?e, "hotkey manager unavailable");
+            (None, Some(e.to_string()))
+        }
+    };
     let update_runtime = Arc::new(Mutex::new(UpdateRuntime::default()));
     let shared = Arc::new(Mutex::new(SharedDaemonState {
         storage,
@@ -151,6 +181,7 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         settings_dirty: false,
         bar_snoozed_until: None,
         quit_requested: false,
+        hotkey_error,
         update_runtime: Arc::clone(&update_runtime),
     }));
 
@@ -160,13 +191,6 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         .spawn(move || {
             serve_ipc_forever(move |req| handle_ipc(&ipc_shared, req));
         })?;
-
-    let (hk_tx, hk_rx) = std::sync::mpsc::channel::<HotkeyEvent>();
-    let hotkey_mgr = WindowsHotkeyManager::start(
-        settings.hotkey.clone(),
-        Some(settings.command_hotkey.clone()),
-        hk_tx,
-    )?;
     let mut tray = match TrayController::new(
         settings.mode,
         settings.ram_policy,
@@ -202,7 +226,29 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     let mut notice_until: Option<Instant> = None;
     let mut last_idle_tick = Instant::now();
 
-    render_idle_pill(&mut pill, &settings, None);
+    let stats_snapshot = {
+        let st = shared.lock().unwrap();
+        st.storage.get_history_stats().unwrap_or_default()
+    };
+    let speech_ready = is_valid_model_dir(&settings.resolve_moonshine_model_dir())
+        && is_moonshine_runtime_installed(settings.moonshine_lib_dir.as_deref());
+    let needs_onboarding = !settings.onboarding_completed
+        && stats_snapshot.total_dictations == 0
+        && !speech_ready;
+
+    if !background_only && needs_onboarding {
+        render_idle_pill(&mut pill, &settings, None);
+        launch_ui_process();
+    } else if !background_only {
+        let ready_hint = format!(
+            "Murmur ready — press {} to dictate",
+            settings.hotkey.display_label()
+        );
+        pill.render(PillMode::Notice, &[0.0; 12], &ready_hint, settings.bar_dock_edge);
+        notice_until = Some(Instant::now() + Duration::from_secs(3));
+    } else {
+        render_idle_pill(&mut pill, &settings, None);
+    }
 
     loop {
         pump_win32_messages();
@@ -252,10 +298,12 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         if settings_dirty {
-            hotkey_mgr.update_bindings(
-                settings_snap.hotkey.clone(),
-                Some(settings_snap.command_hotkey.clone()),
-            );
+            if let Some(hm) = &hotkey_mgr {
+                hm.update_bindings(
+                    settings_snap.hotkey.clone(),
+                    Some(settings_snap.command_hotkey.clone()),
+                );
+            }
             if let Some(t) = &tray {
                 t.sync_checks(
                     settings_snap.mode,
@@ -275,7 +323,9 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         if paused_dirty {
-            hotkey_mgr.set_paused(paused);
+            if let Some(hm) = &hotkey_mgr {
+                hm.set_paused(paused);
+            }
             if paused && let Some(cap) = active_capture.take() {
                 ducker.restore();
                 reclaim_warmup(cap, &mut worker_mgr);
@@ -442,19 +492,27 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
             match p_act {
                 PillAction::ToggleDictation if !paused => {
                     if active_capture.is_some() {
-                        hotkey_mgr.set_dictating(false, false);
+                        if let Some(hm) = &hotkey_mgr {
+                            hm.set_dictating(false, false);
+                        }
                         pending_events.push(HotkeyEvent::StopDictation);
                     } else {
-                        hotkey_mgr.set_dictating(true, true);
+                        if let Some(hm) = &hotkey_mgr {
+                            hm.set_dictating(true, true);
+                        }
                         pending_events.push(HotkeyEvent::StartDictation);
                     }
                 }
                 PillAction::CancelDictation => {
-                    hotkey_mgr.set_dictating(false, false);
+                    if let Some(hm) = &hotkey_mgr {
+                        hm.set_dictating(false, false);
+                    }
                     pending_events.push(HotkeyEvent::CancelDictation);
                 }
                 PillAction::ConfirmDictation => {
-                    hotkey_mgr.set_dictating(false, false);
+                    if let Some(hm) = &hotkey_mgr {
+                        hm.set_dictating(false, false);
+                    }
                     pending_events.push(HotkeyEvent::StopDictation);
                 }
                 PillAction::DraggedToEdge(edge) => {
@@ -500,7 +558,9 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         for ev in pending_events {
             match ev {
                 HotkeyEvent::StartDictation | HotkeyEvent::StartCommand if paused => {
-                    hotkey_mgr.set_dictating(false, false);
+                    if let Some(hm) = &hotkey_mgr {
+                        hm.set_dictating(false, false);
+                    }
                 }
                 HotkeyEvent::StartCommand
                     if active_capture
@@ -524,6 +584,22 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
                     let is_command = matches!(ev, HotkeyEvent::StartCommand);
                     notice_until = None;
                     let settings_snap = shared.lock().unwrap().settings.clone();
+                    let speech_ready = is_valid_model_dir(&settings_snap.resolve_moonshine_model_dir())
+                        && is_moonshine_runtime_installed(settings_snap.moonshine_lib_dir.as_deref());
+                    if !speech_ready {
+                        if let Some(hm) = &hotkey_mgr {
+                            hm.set_dictating(false, false);
+                        }
+                        pill.render(
+                            PillMode::Notice,
+                            &[0.0; 12],
+                            "Setup needed — opening Murmur",
+                            settings_snap.bar_dock_edge,
+                        );
+                        notice_until = Some(Instant::now() + Duration::from_secs(3));
+                        launch_ui_process();
+                        continue;
+                    }
                     let ctx = ctx_provider.capture_active_context();
                     let command_selection = if is_command {
                         ctx_provider
@@ -621,7 +697,9 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
                             );
                         }
                         Err(e) => {
-                            hotkey_mgr.set_dictating(false, false);
+                            if let Some(hm) = &hotkey_mgr {
+                                hm.set_dictating(false, false);
+                            }
                             pill.render(
                                 PillMode::Notice,
                                 &[0.0; 12],
@@ -688,7 +766,7 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
                             &ctx_provider,
                             &injector,
                             &mut pill,
-                            hotkey_mgr.input_seq(),
+                            hotkey_mgr.as_ref().map_or(0, WindowsHotkeyManager::input_seq),
                             &mut last_injection,
                         ) {
                             Ok(None) | Ok(Some(_)) => {
@@ -1129,7 +1207,13 @@ fn update_worker_metrics(
 fn handle_ipc(shared: &Arc<Mutex<SharedDaemonState>>, req: IpcRequest) -> IpcResponse {
     let mut st = shared.lock().unwrap();
     match req {
-        IpcRequest::Ping => IpcResponse::Ok,
+        IpcRequest::Ping => {
+            if st.quit_requested {
+                IpcResponse::Err("Murmur service is stopping".into())
+            } else {
+                IpcResponse::Ok
+            }
+        }
         IpcRequest::Shutdown => {
             st.quit_requested = true;
             IpcResponse::Ok
@@ -1169,6 +1253,7 @@ fn handle_ipc(shared: &Arc<Mutex<SharedDaemonState>>, req: IpcRequest) -> IpcRes
                 active_llm_ready,
                 app_version: current_version().to_string(),
                 update_ready_version,
+                hotkey_error: st.hotkey_error.clone(),
             })
         }
         IpcRequest::GetSettings => IpcResponse::Settings(st.settings.clone()),
@@ -1363,6 +1448,9 @@ fn shutdown_daemon(
     apply_update: Option<(PathBuf, String, Option<String>, RelaunchMode)>,
 ) {
     ducker.restore();
+    if !matches!(apply_update, Some((_, _, _, RelaunchMode::DaemonAndUi))) {
+        flow_core::pipe_win::close_existing_ui_windows();
+    }
     if let Some(mut mgr) = worker_mgr.take() {
         mgr.terminate();
     }
@@ -1567,6 +1655,9 @@ fn run_download_into_runtime(runtime: &Arc<Mutex<UpdateRuntime>>, manifest: &Rel
 }
 
 fn launch_ui_process() {
+    if flow_core::pipe_win::focus_existing_ui_window() {
+        return;
+    }
     if let Ok(exe) = std::env::current_exe() {
         let _ = Command::new(exe).arg("--ui").spawn();
     }
@@ -1603,7 +1694,7 @@ fn sync_windows_startup(enabled: bool) {
                 "/t",
                 "REG_SZ",
                 "/d",
-                &format!("\"{}\"", exe.display()),
+                &format!("\"{}\" --background", exe.display()),
                 "/f",
             ])
             .output();

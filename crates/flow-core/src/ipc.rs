@@ -24,6 +24,7 @@ pub struct DaemonStatus {
     pub active_llm_ready: bool,
     pub app_version: String,
     pub update_ready_version: Option<String>,
+    pub hotkey_error: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

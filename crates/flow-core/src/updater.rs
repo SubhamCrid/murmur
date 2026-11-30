@@ -689,7 +689,7 @@ pub fn check_disk_space_for_update(dir: &Path, asset_size_bytes: u64) -> Result<
 }
 
 #[cfg(target_os = "windows")]
-fn available_disk_bytes(dir: &Path) -> Option<u64> {
+pub(crate) fn available_disk_bytes(dir: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     use windows::core::PCWSTR;
@@ -712,7 +712,7 @@ fn available_disk_bytes(dir: &Path) -> Option<u64> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn available_disk_bytes(_dir: &Path) -> Option<u64> {
+pub(crate) fn available_disk_bytes(_dir: &Path) -> Option<u64> {
     None
 }
 

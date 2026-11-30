@@ -54,6 +54,7 @@ fn main() {
                 | "--check-update"
                 | "--update"
                 | "--uninstall"
+                | "--install-preset"
         )
     }) {
         attach_parent_console();
@@ -68,10 +69,28 @@ fn main() {
         .init();
 
     if args.iter().any(|a| a == "--ui") {
-        let daemon_running = matches!(
-            flow_core::pipe_win::send_ipc_request(&flow_core::IpcRequest::Ping),
-            Ok(flow_core::IpcResponse::Ok)
-        );
+        if flow_core::pipe_win::focus_existing_ui_window() {
+            return;
+        }
+        let Some(_ui_lock) =
+            flow_core::pipe_win::try_acquire_named_mutex(flow_core::pipe_win::UI_LOCK_NAME)
+                .ok()
+                .flatten()
+        else {
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(80));
+                if flow_core::pipe_win::focus_existing_ui_window() {
+                    break;
+                }
+            }
+            return;
+        };
+        let daemon_running =
+            flow_core::pipe_win::is_named_mutex_held(flow_core::pipe_win::DAEMON_LOCK_NAME)
+                && matches!(
+                    flow_core::pipe_win::send_ipc_request(&flow_core::IpcRequest::Ping),
+                    Ok(flow_core::IpcResponse::Ok)
+                );
         if !daemon_running && maybe_apply_staged_update_on_launch(true) {
             return;
         }
@@ -82,7 +101,8 @@ fn main() {
         return;
     }
 
-    if let Err(e) = daemon::run_daemon() {
+    let background_only = args.iter().any(|a| a == "--background");
+    if let Err(e) = daemon::run_daemon(background_only) {
         tracing::error!(?e, "daemon exited with error");
         std::process::exit(1);
     }
@@ -118,7 +138,7 @@ fn handle_cli_command(args: &[String]) -> bool {
             flow_core::current_version()
         );
         println!(
-            "Usage: murmur.exe [--ui | --status | --quit | --version | --check-update | --update | --uninstall]"
+            "Usage: murmur.exe [--background | --ui | --status | --quit | --version | --check-update | --update | --install-preset <full|speech|tiny|none> | --uninstall]"
         );
         return true;
     }
@@ -207,6 +227,43 @@ fn handle_cli_command(args: &[String]) -> bool {
             eprintln!("Uninstall failed: {e}");
             std::process::exit(1);
         }
+        return true;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--install-preset") {
+        let preset_name = args.get(pos + 1).map(String::as_str).unwrap_or("full");
+        let startup_disabled = args.iter().any(|a| a == "--no-startup");
+        let Some(preset) = flow_core::SetupPreset::parse_cli(preset_name) else {
+            eprintln!("Unknown preset '{preset_name}'. Expected: full, speech, tiny, or none.");
+            std::process::exit(1);
+        };
+        println!("Provisioning Murmur preset '{preset_name}'...");
+        let cancel = AtomicBool::new(false);
+        if let Err(e) = flow_core::install_preset_blocking(preset, &cancel, |step, total, prog| {
+            let mb = prog.downloaded_bytes as f64 / (1024.0 * 1024.0);
+            let tot = prog.total_bytes as f64 / (1024.0 * 1024.0);
+            if prog.total_bytes > 0 {
+                print!(
+                    "\r  [{step}/{total}] {} · {mb:.1}/{tot:.1} MB ({:.1} MB/s)   ",
+                    prog.stage, prog.speed_mbps
+                );
+            } else {
+                print!("\r  [{step}/{total}] {}   ", prog.stage);
+            }
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        }) {
+            eprintln!("\nPreset install failed: {e}");
+            std::process::exit(1);
+        }
+        println!("\nFinalizing initial settings...");
+        if let Ok(db) = flow_core::Storage::open(&flow_core::Storage::default_db_path()) {
+            let mut settings = db.load_settings().unwrap_or_default();
+            preset.apply_to_settings(&mut settings);
+            settings.launch_at_startup = !startup_disabled;
+            settings.onboarding_completed = true;
+            let _ = db.save_settings(&settings);
+        }
+        println!("Murmur preset '{preset_name}' is ready.");
         return true;
     }
 

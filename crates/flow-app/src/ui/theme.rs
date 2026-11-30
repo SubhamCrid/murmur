@@ -460,3 +460,26 @@ pub fn paint_status_dot(ui: &mut egui::Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 12.0), egui::Sense::hover());
     ui.painter_at(rect).circle_filled(rect.center(), 3.4, color);
 }
+
+/// Compact circular `(i)` indicator that reveals a clean tooltip on hover.
+pub fn info_icon(ui: &mut egui::Ui, tooltip: &str, p: &Palette) {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+    let hovered = resp.hovered();
+    let ring = if hovered { p.accent } else { p.border };
+    let text = if hovered { p.accent } else { p.text_muted };
+    let fill = if hovered { p.accent_soft } else { Color32::TRANSPARENT };
+    let painter = ui.painter_at(rect);
+    painter.circle_filled(rect.center(), 7.0, fill);
+    painter.circle_stroke(rect.center(), 7.0, Stroke::new(1.0_f32, ring));
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "i",
+        egui::FontId::proportional(10.5),
+        text,
+    );
+    resp.on_hover_ui(|ui| {
+        ui.set_max_width(280.0);
+        ui.label(egui::RichText::new(tooltip).size(12.0).color(p.text_primary));
+    });
+}

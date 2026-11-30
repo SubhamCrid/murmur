@@ -194,6 +194,7 @@ pub struct AppSettings {
     pub auto_download_updates: bool,
     pub last_update_check_unix: Option<u64>,
     pub skipped_update_version: Option<String>,
+    pub onboarding_completed: bool,
 }
 
 impl Default for AppSettings {
@@ -239,6 +240,7 @@ impl Default for AppSettings {
             auto_download_updates: true,
             last_update_check_unix: None,
             skipped_update_version: None,
+            onboarding_completed: false,
         }
     }
 }
@@ -322,9 +324,12 @@ impl AppSettings {
 }
 
 pub fn is_valid_model_dir(dir: &Path) -> bool {
-    dir.join("encoder.ort").is_file()
-        && dir.join("decoder_kv.ort").is_file()
-        && dir.join("tokenizer.bin").is_file()
+    crate::model_catalog::MOONSHINE_STREAMING_FILES
+        .iter()
+        .all(|name| {
+            let p = dir.join(name);
+            p.is_file() && p.metadata().is_ok_and(|m| m.len() > 0)
+        })
 }
 
 fn dir_size_mb(dir: &Path) -> f64 {
@@ -439,6 +444,7 @@ mod tests {
         assert_eq!(parsed.clipboard_restore_delay_ms, 420);
         assert!(parsed.auto_check_updates);
         assert!(parsed.auto_download_updates);
+        assert!(!parsed.onboarding_completed);
     }
 
     #[test]
@@ -453,5 +459,27 @@ mod tests {
             assert_eq!(settings.llm_model, None);
             assert_eq!(settings.refiner_mode, RefinerMode::RuleBased);
         }
+    }
+
+    #[test]
+    fn valid_model_dir_requires_all_streaming_files_non_empty() {
+        let dir = std::env::temp_dir().join(format!("murmur_model_check_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for name in ["encoder.ort", "decoder_kv.ort", "tokenizer.bin"] {
+            std::fs::write(dir.join(name), b"ok").unwrap();
+        }
+        assert!(!is_valid_model_dir(&dir));
+
+        for name in crate::model_catalog::MOONSHINE_STREAMING_FILES {
+            std::fs::write(dir.join(name), b"ok").unwrap();
+        }
+        assert!(is_valid_model_dir(&dir));
+
+        std::fs::write(dir.join("adapter.ort"), b"").unwrap();
+        assert!(!is_valid_model_dir(&dir));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

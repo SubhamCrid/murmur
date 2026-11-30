@@ -53,7 +53,7 @@ fn handle_request(runtime: &mut Option<MoonshineRuntime>, req: WorkerRequest) ->
             let Some(lib_dir) = MoonshineRuntime::resolve_library_dir(moonshine_lib_dir.as_deref())
             else {
                 return WorkerResponse::Err(
-                    "moonshine.dll / onnxruntime.dll not found. Run scripts/fetch-models.ps1."
+                    "Offline speech runtime (moonshine.dll / onnxruntime.dll) is missing. Open Murmur to repair Setup."
                         .into(),
                 );
             };

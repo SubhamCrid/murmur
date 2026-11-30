@@ -1,4 +1,5 @@
 pub mod app;
+pub mod onboarding;
 pub mod theme;
 
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};

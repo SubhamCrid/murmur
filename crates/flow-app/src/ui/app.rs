@@ -12,23 +12,25 @@ use eframe::egui;
 use egui::{Color32, RichText};
 use flow_core::pipe_win::send_ipc_request;
 use flow_core::{
-    AppRule, AppSettings, BarDockEdge, BarVisibility, CatalogTarget, DaemonStatus, DictationMode,
-    DictionaryEntry, DownloadProgress, HistoryEntry, HistoryStats, InstallOutcome, IpcRequest,
-    IpcResponse, NoteEntry, RamPolicy, RefinerMode, RelaunchMode, SemVer, SnippetEntry, Storage,
-    TonePreset, UiTheme, UpdateStateSnapshot, UpdateStatus, current_version, detect_install_mode,
-    download_update_binary, fetch_latest_manifest, install_catalog_target,
-    is_manifest_critical_for, is_valid_model_dir, scan_llm_models, spawn_apply_update, speech_display_name, speech_est_active_ram_mb,
-    speech_est_disk_mb, speech_fits_300mb_budget, speech_tagline, total_local_assets_disk_mb,
-    uninstall_catalog_target, writable_storage_root,
+    AppRule, AppSettings, BarDockEdge, BarVisibility, CapabilityIssueKind, CapabilityReport,
+    CatalogTarget, DaemonStatus, DictationMode, DictionaryEntry, DownloadProgress, HistoryEntry,
+    HistoryStats, InstallOutcome, IpcRequest, IpcResponse, NoteEntry, RamPolicy, RefinerMode,
+    RelaunchMode, SemVer, SnippetEntry, Storage, TonePreset, UiTheme, UpdateStateSnapshot,
+    UpdateStatus, current_version, detect_install_mode, download_update_binary,
+    fetch_latest_manifest, install_catalog_target, is_manifest_critical_for,
+    run_capability_preflight, scan_llm_models, spawn_apply_update, speech_display_name,
+    speech_est_active_ram_mb, speech_est_disk_mb, speech_fits_300mb_budget, speech_tagline,
+    total_local_assets_disk_mb, uninstall_catalog_target, writable_storage_root,
 };
 use moonshine_ffi::{MoonshineArch, MoonshineRuntime};
 use os_bridge::{HotkeyBinding, HotkeyRecorder, HotkeyTriggerMode, PasteShortcut, RecordOutcome};
 
+use crate::ui::onboarding::{OnboardingState, OnboardingStep};
 use crate::ui::theme::{
     NavIcon, Palette, apply_theme, banner_card, card, configure_fonts, divider, editorial_font,
-    keycap_badge, paint_brand_mark, paint_nav_icon, paint_status_dot, palette, pill_badge,
-    primary_button, resolve_is_dark, secondary_button, segmented_tabs, setting_row, subtle_button,
-    toggle_switch,
+    info_icon, keycap_badge, paint_brand_mark, paint_nav_icon, paint_status_dot, palette,
+    pill_badge, primary_button, resolve_is_dark, secondary_button, segmented_tabs, setting_row,
+    subtle_button, toggle_switch,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +59,7 @@ enum HistoryFilter {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HotkeySlot {
+pub enum HotkeySlot {
     Dictation,
     Command,
 }
@@ -77,16 +79,16 @@ struct ActiveInstallJob {
 pub struct MurmurHub {
     tab: NavTab,
     settings_section: SettingsSection,
-    daemon_connected: bool,
+    pub(crate) daemon_connected: bool,
     status: DaemonStatus,
     local_stats: HistoryStats,
-    settings: AppSettings,
+    pub(crate) settings: AppSettings,
     history: Vec<HistoryEntry>,
     notes: Vec<NoteEntry>,
     dictionary: Vec<DictionaryEntry>,
     snippets: Vec<SnippetEntry>,
     app_rules: Vec<AppRule>,
-    devices: Vec<InputDeviceInfo>,
+    pub(crate) devices: Vec<InputDeviceInfo>,
 
     history_search: String,
     history_filter: HistoryFilter,
@@ -129,16 +131,20 @@ pub struct MurmurHub {
     custom_model_input: String,
     custom_lib_input: String,
 
-    capturing_hotkey: Option<HotkeySlot>,
-    hotkey_recorder: HotkeyRecorder,
+    pub(crate) capturing_hotkey: Option<HotkeySlot>,
+    pub(crate) hotkey_recorder: HotkeyRecorder,
     active_install: Option<ActiveInstallJob>,
     confirm_uninstall: Option<CatalogTarget>,
     update_state: UpdateStateSnapshot,
     local_update_rx: Option<mpsc::Receiver<UpdateStateSnapshot>>,
     last_update_poll: Instant,
-    mic_test_session: Option<CaptureSession>,
-    mic_test_error: Option<String>,
-    mic_test_level: f32,
+    pub(crate) capability_report: CapabilityReport,
+    pub(crate) onboarding_active: bool,
+    pub(crate) onboarding: OnboardingState,
+    pub(crate) mic_test_session: Option<CaptureSession>,
+    pub(crate) mic_test_error: Option<String>,
+    pub(crate) mic_test_level: f32,
+    auto_start_attempted: Option<Instant>,
     last_refresh: Instant,
     last_resolved_dark: bool,
     toast: Option<(String, Instant)>,
@@ -204,9 +210,13 @@ impl MurmurHub {
             update_state: UpdateStateSnapshot::default(),
             local_update_rx: None,
             last_update_poll: Instant::now() - Duration::from_secs(10),
+            capability_report: CapabilityReport::default(),
+            onboarding_active: false,
+            onboarding: OnboardingState::default(),
             mic_test_session: None,
             mic_test_error: None,
             mic_test_level: 0.0,
+            auto_start_attempted: None,
             last_refresh: Instant::now() - Duration::from_secs(10),
             last_resolved_dark: false,
             toast: None,
@@ -214,6 +224,13 @@ impl MurmurHub {
         };
         configure_fonts(&cc.egui_ctx);
         app.refresh_all();
+        if !app.daemon_connected {
+            app.ensure_daemon_running_bg();
+        }
+        let any_dictations = app.status.total_dictations > 0 || app.local_stats.total_dictations > 0;
+        app.onboarding_active = !app.settings.onboarding_completed
+            && !any_dictations
+            && !app.capability_report.speech_model_ready;
         app.last_resolved_dark = resolve_is_dark(app.settings.theme);
         apply_theme(&cc.egui_ctx, app.settings.theme);
         cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -263,6 +280,7 @@ impl MurmurHub {
             .map(|p| p.display().to_string())
             .unwrap_or_default();
         self.refresh_lists();
+        self.refresh_capability_report();
     }
 
     fn refresh_lists(&mut self) {
@@ -306,7 +324,7 @@ impl MurmurHub {
         }
     }
 
-    fn save_settings(&mut self, ctx: &egui::Context) {
+    pub(crate) fn save_settings(&mut self, ctx: &egui::Context) {
         self.settings.validate_installed_models();
         self.last_resolved_dark = resolve_is_dark(self.settings.theme);
         apply_theme(ctx, self.settings.theme);
@@ -320,16 +338,46 @@ impl MurmurHub {
         self.set_toast("Saved");
     }
 
+    pub(crate) fn refresh_capability_report(&mut self) {
+        self.capability_report = run_capability_preflight(&self.settings);
+        self.devices = list_input_devices();
+    }
+
     fn set_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now() + Duration::from_secs(2)));
     }
 
-    fn start_daemon_process(&mut self) {
-        if let Ok(exe) = std::env::current_exe()
-            && Command::new(exe).spawn().is_ok()
-        {
+    fn is_starting_daemon(&self) -> bool {
+        !self.daemon_connected
+            && self
+                .auto_start_attempted
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(4))
+    }
+
+    fn ensure_daemon_running_bg(&mut self) {
+        if self.daemon_connected || self.is_starting_daemon() {
+            return;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let mut cmd = Command::new(exe);
+            cmd.arg("--background");
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0000_0008);
+            }
+            if cmd.spawn().is_ok() {
+                self.auto_start_attempted = Some(Instant::now());
+                self.last_refresh = Instant::now() - Duration::from_secs(2);
+            }
+        }
+    }
+
+    pub(crate) fn start_daemon_process(&mut self) {
+        self.auto_start_attempted = None;
+        self.ensure_daemon_running_bg();
+        if self.auto_start_attempted.is_some() {
             self.set_toast("Starting background service...");
-            self.last_refresh = Instant::now() - Duration::from_secs(2);
         }
     }
 
@@ -383,6 +431,7 @@ impl MurmurHub {
                         }
                     }
                     self.save_settings(ctx);
+                    self.refresh_capability_report();
                     self.set_toast(format!("Installed {}", target.display_name()));
                 }
                 InstallOutcome::Cancelled(_) => {
@@ -402,6 +451,7 @@ impl MurmurHub {
             Ok(()) => {
                 self.settings.validate_installed_models();
                 self.save_settings(ctx);
+                self.refresh_capability_report();
                 self.set_toast(format!("Uninstalled {}", target.display_name()));
             }
             Err(e) => {
@@ -415,9 +465,15 @@ impl MurmurHub {
 impl eframe::App for MurmurHub {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_install(ctx);
+        self.poll_onboarding_install(ctx);
         self.poll_update_state();
 
-        if self.last_refresh.elapsed() >= Duration::from_secs(2) {
+        let refresh_interval = if self.is_starting_daemon() {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_secs(2)
+        };
+        if self.last_refresh.elapsed() >= refresh_interval {
             let now_dark = resolve_is_dark(self.settings.theme);
             if now_dark != self.last_resolved_dark {
                 self.last_resolved_dark = now_dark;
@@ -426,6 +482,7 @@ impl eframe::App for MurmurHub {
             if let Some(IpcResponse::Status(s)) = self.ipc_call(IpcRequest::GetStatus) {
                 let dictations_changed = s.total_dictations != self.status.total_dictations;
                 self.status = s;
+                self.auto_start_attempted = None;
                 if dictations_changed {
                     self.refresh_lists();
                 }
@@ -457,7 +514,7 @@ impl eframe::App for MurmurHub {
                 RecordOutcome::Pending => {}
             }
             ctx.request_repaint_after(Duration::from_millis(16));
-        } else if self.active_install.is_some() {
+        } else if self.active_install.is_some() || self.onboarding.is_installing() {
             ctx.request_repaint_after(Duration::from_millis(60));
         } else if let Some(sess) = self.mic_test_session.as_mut() {
             let mut buf = Vec::with_capacity(1024);
@@ -467,8 +524,15 @@ impl eframe::App for MurmurHub {
                 self.mic_test_level = (self.mic_test_level * 0.6) + (rms * 4.5).min(1.0) * 0.4;
             }
             ctx.request_repaint_after(Duration::from_millis(33));
+        } else if self.is_starting_daemon() {
+            ctx.request_repaint_after(Duration::from_millis(120));
         } else {
             ctx.request_repaint_after(Duration::from_secs(1));
+        }
+
+        if self.onboarding_active {
+            self.render_onboarding(ctx);
+            return;
         }
 
         let p = palette(self.settings.theme);
@@ -531,7 +595,9 @@ impl eframe::App for MurmurHub {
                     });
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
-                        let (dot_col, status_text) = if !self.daemon_connected {
+                        let (dot_col, status_text) = if self.is_starting_daemon() {
+                            (p.text_muted, "Starting service...".to_string())
+                        } else if !self.daemon_connected {
                             (p.danger, "Service offline".to_string())
                         } else if self.status.paused {
                             (p.text_muted, "Paused".to_string())
@@ -549,11 +615,11 @@ impl eframe::App for MurmurHub {
                         ui.label(RichText::new(status_text).size(11.5).color(dot_col));
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if !self.daemon_connected {
+                            if !self.daemon_connected && !self.is_starting_daemon() {
                                 if subtle_button(ui, "Start", &p, false).clicked() {
                                     self.start_daemon_process();
                                 }
-                            } else {
+                            } else if self.daemon_connected {
                                 let lbl = if self.status.paused { "Resume" } else { "Pause" };
                                 if subtle_button(ui, lbl, &p, false).clicked() {
                                     let next = !self.status.paused;
@@ -688,7 +754,7 @@ impl MurmurHub {
             });
         });
 
-        if !self.daemon_connected {
+        if !self.daemon_connected && !self.is_starting_daemon() {
             ui.add_space(12.0);
             banner_card(ui, p, |ui| {
                 ui.horizontal(|ui| {
@@ -706,34 +772,80 @@ impl MurmurHub {
             });
         }
 
-        let any_speech_ready = self.settings.scan_installed_models().iter().any(|m| m.available)
-            && dll_dir_present(&self.settings);
-        if !any_speech_ready {
+        let issues = self.capability_report.issues(
+            &self.settings,
+            self.daemon_connected,
+            self.status.hotkey_error.as_deref(),
+        );
+        let non_daemon_issues: Vec<_> = issues
+            .into_iter()
+            .filter(|i| i.kind != CapabilityIssueKind::DaemonOffline)
+            .collect();
+
+        if !non_daemon_issues.is_empty() {
             ui.add_space(10.0);
             banner_card(ui, p, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("No offline speech model installed yet — install a starter pack (100% local).")
-                            .size(13.0)
-                            .color(p.text_primary),
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Setup & Capability Check").size(14.0).strong());
+                    info_icon(
+                        ui,
+                        "Murmur checks speech models, local AI, microphone, and hotkeys on launch so nothing quietly limits dictation.",
+                        p,
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let busy = self.active_install.is_some();
-                        if secondary_button(ui, "Models & Memory", p).clicked() {
-                            self.tab = NavTab::Settings;
-                            self.settings_section = SettingsSection::EngineRam;
+                        if subtle_button(ui, "Re-check", p, false).clicked() {
+                            self.refresh_capability_report();
                         }
-                        if !busy
-                            && primary_button(ui, "Install Recommended (~136 MB)", p).clicked()
-                        {
-                            self.start_install(CatalogTarget::Speech(MoonshineArch::SmallStreaming));
-                        }
-                        if !busy
-                            && secondary_button(ui, "Ultra-Light (~43 MB)", p).clicked()
-                        {
-                            self.start_install(CatalogTarget::Speech(MoonshineArch::TinyStreaming));
+                        if subtle_button(ui, "Open Setup Guide", p, false).clicked() {
+                            self.onboarding.step = OnboardingStep::Capability;
+                            self.onboarding_active = true;
                         }
                     });
+                });
+                ui.add_space(6.0);
+                for issue in &non_daemon_issues {
+                    ui.horizontal_wrapped(|ui| {
+                        paint_status_dot(ui, p.danger);
+                        ui.label(RichText::new(&issue.title).size(12.5).strong().color(p.text_primary));
+                        info_icon(ui, &issue.detail, p);
+                    });
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let busy = self.active_install.is_some() || self.onboarding.is_installing();
+                    let missing_speech = non_daemon_issues.iter().any(|i| {
+                        matches!(
+                            i.kind,
+                            CapabilityIssueKind::SpeechDllMissing
+                                | CapabilityIssueKind::SpeechDllLoadFailed
+                                | CapabilityIssueKind::SpeechModelMissing
+                        )
+                    });
+                    let missing_ai = non_daemon_issues
+                        .iter()
+                        .any(|i| i.kind == CapabilityIssueKind::AiUnavailable);
+                    let hotkey_err = non_daemon_issues
+                        .iter()
+                        .any(|i| i.kind == CapabilityIssueKind::HotkeyFailed);
+
+                    if !busy && missing_speech {
+                        if primary_button(ui, "Run Guided Setup", p).clicked() {
+                            self.onboarding.step = OnboardingStep::Capability;
+                            self.onboarding_active = true;
+                        }
+                        if secondary_button(ui, "Install Speech Only (~136 MB)", p).clicked() {
+                            self.start_install(CatalogTarget::Speech(MoonshineArch::SmallStreaming));
+                        }
+                    } else if !busy
+                        && missing_ai
+                        && primary_button(ui, "Install Local AI (~233 MB)", p).clicked()
+                    {
+                        self.start_install(CatalogTarget::Llm(flow_core::LlmModelId::Lfm25_350M));
+                    }
+                    if hotkey_err && secondary_button(ui, "Fix Shortcut", p).clicked() {
+                        self.tab = NavTab::Settings;
+                        self.settings_section = SettingsSection::General;
+                    }
                 });
             });
         }
@@ -2536,7 +2648,7 @@ impl MurmurHub {
         }
     }
 
-    fn render_help(&self, ui: &mut egui::Ui, p: &Palette) {
+    fn render_help(&mut self, ui: &mut egui::Ui, p: &Palette) {
         ui.label(
             RichText::new("Shortcuts & Help")
                 .font(editorial_font(24.0))
@@ -2572,35 +2684,103 @@ impl MurmurHub {
 
         ui.add_space(12.0);
         card(ui, p, |ui| {
-            ui.label(RichText::new("Local Runtime Diagnostics").size(15.0).strong());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Local Runtime Diagnostics").size(15.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if secondary_button(ui, "Run Setup Guide", p).clicked() {
+                        self.onboarding.step = OnboardingStep::Capability;
+                        self.onboarding_active = true;
+                    }
+                    if subtle_button(ui, "Refresh", p, false).clicked() {
+                        self.refresh_capability_report();
+                    }
+                });
+            });
             ui.add_space(8.0);
             let model_dir = self.settings.resolve_moonshine_model_dir();
-            let model_ok = is_valid_model_dir(&model_dir);
             let dll_dir =
                 MoonshineRuntime::resolve_library_dir(self.settings.moonshine_lib_dir.as_deref());
+            let rep = &self.capability_report;
 
-            for (label, value, ok) in [
+            for (label, value, ok, tip) in [
+                (
+                    "Background service",
+                    if self.daemon_connected {
+                        format!("Running ({})", self.status.state_label)
+                    } else {
+                        "Offline".into()
+                    },
+                    self.daemon_connected,
+                    "Handles global hotkeys, audio capture, and the floating bar.",
+                ),
+                (
+                    "Speech DLLs",
+                    if rep.speech_dll_load_ok {
+                        dll_dir
+                            .map(|d| d.display().to_string())
+                            .unwrap_or_else(|| "Loaded".into())
+                    } else if let Some(err) = &rep.speech_dll_error {
+                        format!("Failed to load: {err}")
+                    } else {
+                        "Missing — run Setup Guide to install".into()
+                    },
+                    rep.speech_dll_load_ok,
+                    "Requires moonshine.dll, onnxruntime.dll, and Windows x64 VC++ runtime.",
+                ),
+                (
+                    "Speech model",
+                    if rep.speech_model_ready {
+                        model_dir.display().to_string()
+                    } else {
+                        "Not installed".into()
+                    },
+                    rep.speech_model_ready,
+                    "Moonshine streaming ONNX weights for 100% local dictation.",
+                ),
+                (
+                    "Local AI & Command Mode",
+                    if rep.llm_ready {
+                        "Ready (LFM2.5 350M + llama.cpp)".into()
+                    } else {
+                        "Not installed (Rule-Based cleanup active)".into()
+                    },
+                    rep.llm_ready,
+                    "Optional local SLM for AI grammar cleanup and Command Mode rewrites.",
+                ),
+                (
+                    "Microphone",
+                    rep.default_mic
+                        .clone()
+                        .unwrap_or_else(|| "No input device detected".into()),
+                    !rep.mic_names.is_empty(),
+                    "Audio input device used during dictation.",
+                ),
+                (
+                    "Hotkeys",
+                    self.status
+                        .hotkey_error
+                        .clone()
+                        .unwrap_or_else(|| {
+                            format!(
+                                "{} / {}",
+                                self.settings.hotkey.display_label(),
+                                self.settings.command_hotkey.display_label()
+                            )
+                        }),
+                    self.status.hotkey_error.is_none(),
+                    "Global shortcuts for Dictation and Command Mode.",
+                ),
                 (
                     "Database",
                     Storage::default_db_path().display().to_string(),
                     true,
-                ),
-                (
-                    "Active model",
-                    model_dir.display().to_string(),
-                    model_ok,
-                ),
-                (
-                    "Inference DLLs",
-                    dll_dir
-                        .map(|d| d.display().to_string())
-                        .unwrap_or_else(|| "Not found (run scripts/fetch-models.ps1)".into()),
-                    dll_dir_present(&self.settings),
+                    "Local SQLite WAL database storing history, notes, dictionary, and settings.",
                 ),
             ] {
                 ui.horizontal(|ui| {
                     paint_status_dot(ui, if ok { p.mint } else { p.danger });
                     ui.label(RichText::new(format!("{label}:")).size(12.5).strong());
+                    info_icon(ui, tip, p);
                     ui.label(RichText::new(value).size(12.5).color(p.text_muted));
                 });
                 ui.add_space(2.0);
@@ -2964,8 +3144,4 @@ impl MurmurHub {
             );
         });
     }
-}
-
-fn dll_dir_present(settings: &AppSettings) -> bool {
-    MoonshineRuntime::resolve_library_dir(settings.moonshine_lib_dir.as_deref()).is_some()
 }

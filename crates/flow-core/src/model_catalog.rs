@@ -1,8 +1,8 @@
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use directories::ProjectDirs;
 use moonshine_ffi::MoonshineArch;
@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::is_valid_model_dir;
+use crate::updater::available_disk_bytes;
 
 const MOONSHINE_WHEEL_URL: &str = "https://files.pythonhosted.org/packages/7f/07/aafde753e2819bc5dca333b45a90f3dad475a41da2c97ddd60ccc6e37479/moonshine_voice-0.1.6-py3-none-win_amd64.whl";
 const MOONSHINE_WHEEL_SHA256: &str =
@@ -19,7 +20,7 @@ const LLAMA_WIN_CPU_URL: &str = "https://github.com/ggml-org/llama.cpp/releases/
 const LLAMA_WIN_CPU_SHA256: &str =
     "1779f4a2536035a2e0e83d8c405705dc335e656962da28ad0e2696563c4d9959";
 
-const MOONSHINE_STREAMING_FILES: &[&str] = &[
+pub const MOONSHINE_STREAMING_FILES: &[&str] = &[
     "adapter.ort",
     "cross_kv.ort",
     "decoder_kv.ort",
@@ -180,17 +181,34 @@ pub fn local_app_data_root() -> Option<PathBuf> {
 }
 
 /// Ordered candidate roots for reading existing models and vendor runtimes.
+/// In installed mode, `%LOCALAPPDATA%\Murmur\Murmur\data` takes precedence over `cwd`
+/// so launching Murmur from any folder behaves deterministically.
 pub fn candidate_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
+    let installed = matches!(
+        crate::updater::detect_install_mode(),
+        crate::updater::InstallMode::Installed
+    );
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        push_unique_root(&mut roots, parent.to_path_buf());
+    }
+
+    if installed && let Some(app_data) = local_app_data_root() {
+        push_unique_root(&mut roots, app_data);
+    }
+
     if let Ok(cwd) = std::env::current_dir() {
         push_unique_root(&mut roots, cwd);
     }
     if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors().skip(1).take(5) {
+        for ancestor in exe.ancestors().skip(2).take(4) {
             push_unique_root(&mut roots, ancestor.to_path_buf());
         }
     }
-    if let Some(app_data) = local_app_data_root() {
+    if !installed && let Some(app_data) = local_app_data_root() {
         push_unique_root(&mut roots, app_data);
     }
     roots
@@ -360,6 +378,23 @@ fn dir_bytes_recursive(dir: &Path) -> u64 {
     sum
 }
 
+pub fn check_disk_space_mb(dir: &Path, required_mb: u64) -> Result<(), String> {
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("Cannot access storage directory '{}': {e}", dir.display()))?;
+    let required_bytes = required_mb.saturating_mul(1024 * 1024);
+    if let Some(free) = available_disk_bytes(dir)
+        && free < required_bytes
+    {
+        return Err(format!(
+            "Not enough free disk space in '{}': need {:.0} MB, have {:.0} MB free.",
+            dir.display(),
+            required_mb,
+            free as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    Ok(())
+}
+
 pub fn install_catalog_target<F>(
     target: CatalogTarget,
     cancel: &AtomicBool,
@@ -369,6 +404,20 @@ where
     F: FnMut(DownloadProgress),
 {
     let root = writable_storage_root();
+    let est_mb = match target {
+        CatalogTarget::Speech(arch) => {
+            let dll_mb = if is_moonshine_runtime_installed(None) { 0 } else { 30 };
+            speech_est_disk_mb(arch).ceil() as u64 + dll_mb + 150
+        }
+        CatalogTarget::Llm(id) => {
+            let engine_mb = if resolve_llama_server_path().is_some() { 0 } else { 40 };
+            id.est_disk_mb().ceil() as u64 + engine_mb + 150
+        }
+    };
+    if let Err(e) = check_disk_space_mb(&root, est_mb) {
+        return InstallOutcome::Failed(target, e);
+    }
+
     match target {
         CatalogTarget::Speech(arch) => {
             if !is_moonshine_runtime_installed(None)
@@ -620,54 +669,145 @@ where
     }
 
     let part_path = dest.with_extension("part");
-    let _ = fs::remove_file(&part_path);
+    const MAX_ATTEMPTS: usize = 3;
+    let mut last_err = String::new();
 
+    for attempt in 0..MAX_ATTEMPTS {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(InstallErr::Cancelled);
+        }
+        match download_once_resumable(url, &part_path, target, stage, cancel, on_progress) {
+            Ok((downloaded, total_bytes, elapsed_secs)) => {
+                if let Some(expected) = expected_sha256 {
+                    let ok = verify_file_sha256(&part_path, expected)
+                        .map_err(|e| InstallErr::Msg(e.to_string()))?;
+                    if !ok {
+                        let _ = fs::remove_file(&part_path);
+                        return Err(InstallErr::Msg(format!(
+                            "Checksum mismatch for {}",
+                            dest.file_name().and_then(|n| n.to_str()).unwrap_or("file")
+                        )));
+                    }
+                }
+
+                if dest.exists() {
+                    let _ = fs::remove_file(dest);
+                }
+                fs::rename(&part_path, dest).map_err(|e| {
+                    let _ = fs::remove_file(&part_path);
+                    InstallErr::Msg(e.to_string())
+                })?;
+
+                on_progress(DownloadProgress {
+                    target,
+                    stage: stage.to_string(),
+                    downloaded_bytes: downloaded,
+                    total_bytes: total_bytes.max(downloaded),
+                    speed_mbps: (downloaded as f64 / (1024.0 * 1024.0)) / elapsed_secs.max(0.05),
+                });
+                return Ok(());
+            }
+            Err(InstallErr::Cancelled) => return Err(InstallErr::Cancelled),
+            Err(InstallErr::Msg(msg)) => {
+                last_err = msg;
+                if attempt + 1 < MAX_ATTEMPTS {
+                    let wait_ms = (1000u64) << attempt;
+                    let steps = wait_ms / 100;
+                    for _ in 0..steps {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(InstallErr::Cancelled);
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+        }
+    }
+
+    Err(InstallErr::Msg(last_err))
+}
+
+fn download_once_resumable<F>(
+    url: &str,
+    part_path: &Path,
+    target: CatalogTarget,
+    stage: &str,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<(u64, u64, f64), InstallErr>
+where
+    F: FnMut(DownloadProgress),
+{
+    let existing_len = fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
     let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(15))
-        .timeout_read(std::time::Duration::from_secs(45))
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(45))
         .build();
-    let resp = agent
-        .get(url)
-        .set("User-Agent", "Murmur/0.1")
-        .call()
-        .map_err(|e| InstallErr::Msg(format!("Download error: {e}")))?;
 
-    let total_bytes = resp
+    let mut req = agent.get(url).set("User-Agent", "Murmur/0.1");
+    if existing_len > 0 {
+        req = req.set("Range", &format!("bytes={existing_len}-"));
+    }
+
+    let resp = match req.call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(416, _)) if existing_len > 0 => {
+            // Stale or complete `.part` beyond EOF; restart cleanly from byte 0.
+            let _ = fs::remove_file(part_path);
+            agent
+                .get(url)
+                .set("User-Agent", "Murmur/0.1")
+                .call()
+                .map_err(|e| InstallErr::Msg(format!("Download error: {e}")))?
+        }
+        Err(e) => return Err(InstallErr::Msg(format!("Download error: {e}"))),
+    };
+
+    let resuming = resp.status() == 206 && existing_len > 0;
+    let body_len = resp
         .header("Content-Length")
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
+    let total_bytes = if resuming {
+        existing_len.saturating_add(body_len)
+    } else {
+        body_len
+    };
+
+    let mut out = if resuming {
+        OpenOptions::new()
+            .append(true)
+            .open(part_path)
+            .map_err(|e| InstallErr::Msg(e.to_string()))?
+    } else {
+        File::create(part_path).map_err(|e| InstallErr::Msg(e.to_string()))?
+    };
 
     let mut reader = resp.into_reader();
-    let mut out = File::create(&part_path).map_err(|e| InstallErr::Msg(e.to_string()))?;
-    let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
-    let mut downloaded = 0u64;
+    let mut downloaded = if resuming { existing_len } else { 0 };
+    let mut session_bytes = 0u64;
     let started = Instant::now();
     let mut last_emit = Instant::now();
 
     loop {
         if cancel.load(Ordering::Relaxed) {
-            drop(out);
-            let _ = fs::remove_file(&part_path);
             return Err(InstallErr::Cancelled);
         }
-        let n = reader.read(&mut buf).map_err(|e| {
-            let _ = fs::remove_file(&part_path);
-            InstallErr::Msg(format!("Stream read error: {e}"))
-        })?;
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| InstallErr::Msg(format!("Stream read error: {e}")))?;
         if n == 0 {
             break;
         }
-        out.write_all(&buf[..n]).map_err(|e| {
-            let _ = fs::remove_file(&part_path);
-            InstallErr::Msg(e.to_string())
-        })?;
-        hasher.update(&buf[..n]);
-        downloaded += n as u64;
+        out.write_all(&buf[..n])
+            .map_err(|e| InstallErr::Msg(e.to_string()))?;
+        downloaded = downloaded.saturating_add(n as u64);
+        session_bytes = session_bytes.saturating_add(n as u64);
 
         if last_emit.elapsed().as_millis() >= 90 {
             let elapsed = started.elapsed().as_secs_f64().max(0.05);
-            let speed_mbps = (downloaded as f64 / (1024.0 * 1024.0)) / elapsed;
+            let speed_mbps = (session_bytes as f64 / (1024.0 * 1024.0)) / elapsed;
             on_progress(DownloadProgress {
                 target,
                 stage: stage.to_string(),
@@ -679,36 +819,14 @@ where
         }
     }
     out.flush().map_err(|e| InstallErr::Msg(e.to_string()))?;
-    drop(out);
 
-    if let Some(expected) = expected_sha256 {
-        let actual = format!("{:x}", hasher.finalize());
-        if !actual.eq_ignore_ascii_case(expected) {
-            let _ = fs::remove_file(&part_path);
-            return Err(InstallErr::Msg(format!(
-                "Checksum mismatch for {}: expected {expected}, got {actual}",
-                dest.file_name().and_then(|n| n.to_str()).unwrap_or("file")
-            )));
-        }
+    if body_len > 0 && session_bytes != body_len {
+        return Err(InstallErr::Msg(format!(
+            "Incomplete download: expected {body_len} bytes in response, received {session_bytes}"
+        )));
     }
 
-    if dest.exists() {
-        let _ = fs::remove_file(dest);
-    }
-    fs::rename(&part_path, dest).map_err(|e| {
-        let _ = fs::remove_file(&part_path);
-        InstallErr::Msg(e.to_string())
-    })?;
-
-    let elapsed = started.elapsed().as_secs_f64().max(0.05);
-    on_progress(DownloadProgress {
-        target,
-        stage: stage.to_string(),
-        downloaded_bytes: downloaded,
-        total_bytes: total_bytes.max(downloaded),
-        speed_mbps: (downloaded as f64 / (1024.0 * 1024.0)) / elapsed,
-    });
-    Ok(())
+    Ok((downloaded, total_bytes, started.elapsed().as_secs_f64()))
 }
 
 fn verify_file_sha256(path: &Path, expected_hex: &str) -> std::io::Result<bool> {
@@ -751,9 +869,17 @@ fn extract_zip_entries(
         if !want {
             continue;
         }
+        let tmp_path = dest_dir.join(format!("{leaf}.tmp"));
         let out_path = dest_dir.join(&leaf);
-        let mut out = File::create(&out_path).map_err(|e| e.to_string())?;
-        std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+        {
+            let mut out = File::create(&tmp_path).map_err(|e| e.to_string())?;
+            std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            out.flush().map_err(|e| e.to_string())?;
+        }
+        if out_path.exists() {
+            let _ = fs::remove_file(&out_path);
+        }
+        fs::rename(&tmp_path, &out_path).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -761,6 +887,18 @@ fn extract_zip_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_roots_includes_local_app_data_and_dedups() {
+        let roots = candidate_roots();
+        assert!(!roots.is_empty());
+        if let Some(app_data) = local_app_data_root() {
+            assert!(roots.contains(&app_data));
+        }
+        let mut unique = roots.clone();
+        unique.dedup();
+        assert_eq!(roots.len(), unique.len());
+    }
 
     #[test]
     fn verify_sha256_matches_and_rejects_mismatch() {
@@ -778,5 +916,84 @@ mod tests {
         assert!(speech_fits_300mb_budget(MoonshineArch::TinyStreaming));
         assert!(speech_fits_300mb_budget(MoonshineArch::SmallStreaming));
         assert!(!speech_fits_300mb_budget(MoonshineArch::MediumStreaming));
+    }
+
+    #[test]
+    fn resumable_download_recovers_after_truncated_stream() {
+        use std::io::BufRead;
+        use std::net::TcpListener;
+
+        let payload: Vec<u8> = (0..128 * 1024).map(|i| (i % 251) as u8).collect();
+        let expected_sha = format!("{:x}", Sha256::digest(&payload));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_srv = payload.clone();
+
+        let srv = std::thread::spawn(move || {
+            // Request 1: send 200 OK with full Content-Length, then truncate after 32 KiB.
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = std::io::BufReader::new(&stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                    payload_srv.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&payload_srv[..32 * 1024]);
+                let _ = stream.flush();
+            }
+
+            // Request 2: expect Range: bytes=32768- and send 206 Partial Content with remainder.
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = std::io::BufReader::new(&stream);
+                let mut offset = 0usize;
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    if let Some(rest) = line.to_ascii_lowercase().strip_prefix("range: bytes=")
+                        && let Some(num) = rest.split('-').next()
+                    {
+                        offset = num.trim().parse().unwrap_or(0);
+                    }
+                    line.clear();
+                }
+                let tail = &payload_srv[offset..];
+                let header = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                    tail.len(),
+                    offset,
+                    payload_srv.len() - 1,
+                    payload_srv.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(tail);
+                let _ = stream.flush();
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("murmur_resume_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let dest = tmp.join("model.bin");
+        let cancel = AtomicBool::new(false);
+        let url = format!("http://{addr}/model.bin");
+
+        let res = download_file_checked(
+            &url,
+            &dest,
+            Some(&expected_sha),
+            CatalogTarget::Speech(MoonshineArch::TinyStreaming),
+            "Test Resume",
+            &cancel,
+            &mut |_| {},
+        );
+        assert!(res.is_ok());
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

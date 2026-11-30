@@ -134,8 +134,28 @@ impl MoonshineRuntime {
         }
 
         let mut candidates = Vec::new();
-        if let Ok(exe) = std::env::current_exe() {
-            for ancestor in exe.ancestors().skip(1).take(5) {
+        let exe_opt = std::env::current_exe().ok();
+        let installed_mode = exe_opt.as_ref().is_some_and(|exe| {
+            std::env::var_os("LOCALAPPDATA").is_some_and(|local| {
+                let programs_murmur = PathBuf::from(local).join("Programs").join("Murmur");
+                exe.parent()
+                    .is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(&programs_murmur.to_string_lossy()))
+            })
+        });
+
+        if let Some(exe) = &exe_opt
+            && let Some(parent) = exe.parent()
+        {
+            candidates.push(parent.to_path_buf());
+            candidates.push(parent.join("vendor").join("moonshine").join("windows-x86_64"));
+        }
+
+        if installed_mode {
+            push_local_app_data_candidates(&mut candidates);
+        }
+
+        if let Some(exe) = &exe_opt {
+            for ancestor in exe.ancestors().skip(2).take(4) {
                 candidates.push(ancestor.to_path_buf());
                 candidates.push(ancestor.join("vendor").join("moonshine").join("windows-x86_64"));
             }
@@ -144,9 +164,8 @@ impl MoonshineRuntime {
             candidates.push(cwd.clone());
             candidates.push(cwd.join("vendor").join("moonshine").join("windows-x86_64"));
         }
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            let base = PathBuf::from(local).join("Murmur");
-            candidates.push(base.join("vendor").join("moonshine").join("windows-x86_64"));
+        if !installed_mode {
+            push_local_app_data_candidates(&mut candidates);
         }
 
         candidates
@@ -155,18 +174,19 @@ impl MoonshineRuntime {
     }
 
     pub fn open(lib_dir: &Path) -> Result<Self, MoonshineError> {
-        let ort_path = lib_dir.join("onnxruntime.dll");
-        let ms_path = lib_dir.join("moonshine.dll");
+        let abs_dir = std::path::absolute(lib_dir).unwrap_or_else(|_| lib_dir.to_path_buf());
+        let ort_path = abs_dir.join("onnxruntime.dll");
+        let ms_path = abs_dir.join("moonshine.dll");
 
-        // Load onnxruntime.dll explicitly first so moonshine.dll resolves it from the same directory
-        // regardless of current working directory or PATH.
-        let ort_lib = unsafe { Library::new(&ort_path) }.map_err(|source| {
+        // Load onnxruntime.dll + moonshine.dll pinned to `abs_dir` first so Windows never resolves a
+        // conflicting runtime DLL from PATH or an unrelated working directory.
+        let ort_lib = load_pinned_library(&ort_path).map_err(|source| {
             MoonshineError::LibraryLoad {
                 path: ort_path,
                 source,
             }
         })?;
-        let lib = unsafe { Library::new(&ms_path) }.map_err(|source| {
+        let lib = load_pinned_library(&ms_path).map_err(|source| {
             MoonshineError::LibraryLoad {
                 path: ms_path,
                 source,
@@ -512,6 +532,46 @@ fn extract_final_result(out_ptr: *mut sys::TranscriptC, fallback_ms: u32) -> Moo
         line_count: lines.len(),
         latency_ms,
     }
+}
+
+fn push_local_app_data_candidates(candidates: &mut Vec<PathBuf>) {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let local_path = PathBuf::from(local);
+        // `directories::ProjectDirs::from("com", "Murmur", "Murmur")` resolves to `Murmur\Murmur\data` on Windows.
+        candidates.push(
+            local_path
+                .join("Murmur")
+                .join("Murmur")
+                .join("data")
+                .join("vendor")
+                .join("moonshine")
+                .join("windows-x86_64"),
+        );
+        candidates.push(
+            local_path
+                .join("Murmur")
+                .join("vendor")
+                .join("moonshine")
+                .join("windows-x86_64"),
+        );
+    }
+}
+
+fn load_pinned_library(path: &Path) -> Result<Library, libloading::Error> {
+    #[cfg(target_os = "windows")]
+    {
+        const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+        const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+        if let Ok(win_lib) = unsafe {
+            libloading::os::windows::Library::load_with_flags(
+                path,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            )
+        } {
+            return Ok(win_lib.into());
+        }
+    }
+    unsafe { Library::new(path) }
 }
 
 #[cfg(test)]
