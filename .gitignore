@@ -7,8 +7,12 @@
 *.onnx
 *.bin
 *.safetensors
+*.gguf
+*.ggml
+*.part
 models/*
 !models/README.md
+vendor/llama/
 vendor/**/*.dll
 vendor/**/*.lib
 vendor/**/*.a

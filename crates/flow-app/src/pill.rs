@@ -47,7 +47,9 @@ pub enum PillMode {
     Hidden,
     IdleDock,
     Listening,
+    CommandListening,
     Refining,
+    RefiningAi,
     Notice,
 }
 
@@ -404,15 +406,21 @@ fn draw_capsule(
     }
 
     let trimmed = text.trim();
-    if mode == PillMode::Listening {
+    if matches!(mode, PillMode::Listening | PillMode::CommandListening) {
+        let is_command = mode == PillMode::CommandListening;
         let wave_w_dip = 44.0;
         let btn_area_dip = 62.0;
         let max_text_dip = 230.0;
+        let display_preview = if is_command && trimmed.is_empty() {
+            "Command..."
+        } else {
+            trimmed
+        };
 
-        let (text_draw_str, text_w_dip) = if !trimmed.is_empty() {
+        let (text_draw_str, text_w_dip) = if !display_preview.is_empty() {
             if let Some(f) = font {
                 let px_size = 12.2 * scale;
-                let fitted = fit_tail_text(f, trimmed, px_size, max_text_dip * scale);
+                let fitted = fit_tail_text(f, display_preview, px_size, max_text_dip * scale);
                 let measured_dip = measure_text_width(f, &fitted, px_size) / scale;
                 (Some(fitted), (measured_dip + 14.0).min(max_text_dip + 14.0))
             } else {
@@ -480,7 +488,11 @@ fn draw_capsule(
         };
 
         let mut bar_paint = Paint::default();
-        bar_paint.set_color(Color::from_rgba8(244, 244, 245, 242));
+        if is_command {
+            bar_paint.set_color(Color::from_rgba8(110, 231, 183, 245));
+        } else {
+            bar_paint.set_color(Color::from_rgba8(244, 244, 245, 242));
+        }
         bar_paint.anti_alias = true;
         let bw = 2.1 * scale;
         let step = 4.4 * scale;
@@ -501,7 +513,11 @@ fn draw_capsule(
             x: wave_start_x + 9.0 * step + 6.0 * scale,
             y: cy,
             size_px: 12.2 * scale,
-            color: [232, 232, 236],
+            color: if is_command {
+                [167, 243, 208]
+            } else {
+                [232, 232, 236]
+            },
         });
 
         return CapsuleLayout {
@@ -517,8 +533,9 @@ fn draw_capsule(
         };
     }
 
-    if mode == PillMode::Refining {
-        let w = 104.0 * scale;
+    if matches!(mode, PillMode::Refining | PillMode::RefiningAi) {
+        let is_ai = mode == PillMode::RefiningAi;
+        let w = (if is_ai { 132.0 } else { 104.0 }) * scale;
         let h = 32.0 * scale;
         let x = (cw - w) * 0.5;
         let y = match edge {
@@ -528,18 +545,34 @@ fn draw_capsule(
         let cy = y + h * 0.5;
         draw_shadow_and_capsule(pixmap, x, y, w, h, scale, false);
 
-        let cx = x + w * 0.5;
+        let cx = if is_ai { x + 32.0 * scale } else { x + w * 0.5 };
         for i in -1_i32..=1 {
             let phase = ((elapsed * 5.0 - (i as f32) * 0.8).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
             let alpha = (95.0 + phase * 155.0) as u8;
             let r = (2.1 + phase * 0.9) * scale;
-            if let Some(dot) = PathBuilder::from_circle(cx + (i as f32) * 11.0 * scale, cy, r) {
+            if let Some(dot) = PathBuilder::from_circle(cx + (i as f32) * 10.0 * scale, cy, r) {
                 let mut p = Paint::default();
-                p.set_color(Color::from_rgba8(244, 244, 245, alpha));
+                if is_ai {
+                    p.set_color(Color::from_rgba8(110, 231, 183, alpha));
+                } else {
+                    p.set_color(Color::from_rgba8(244, 244, 245, alpha));
+                }
                 p.anti_alias = true;
                 pixmap.fill_path(&dot, &p, FillRule::Winding, Transform::identity(), None);
             }
         }
+
+        let text_draw = if is_ai {
+            Some(TextDrawSpec {
+                content: "Polishing".into(),
+                x: x + 56.0 * scale,
+                y: cy,
+                size_px: 12.0 * scale,
+                color: [167, 243, 208],
+            })
+        } else {
+            None
+        };
 
         return CapsuleLayout {
             cancel_rect: HitRect::default(),
@@ -550,7 +583,7 @@ fn draw_capsule(
                 x1: x + w,
                 y1: y + h,
             },
-            text_draw: None,
+            text_draw,
         };
     }
 

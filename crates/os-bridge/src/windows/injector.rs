@@ -13,8 +13,8 @@ use windows::Win32::System::Memory::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
-    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
-    VK_V,
+    VK_C, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
+    VK_RWIN, VK_V,
 };
 
 use crate::traits::{OsError, PasteShortcut, TextInjector};
@@ -46,6 +46,35 @@ impl TextInjector for WindowsTextInjector {
                 send_unicode_string(text)
             }
         }
+    }
+
+    fn capture_selection_via_copy(&self) -> Option<String> {
+        let previous = read_clipboard_unicode_text();
+        let seq_before = unsafe { GetClipboardSequenceNumber() };
+        release_stuck_modifiers();
+        thread::sleep(Duration::from_millis(20));
+
+        if send_combo(&[VK_LCONTROL, VK_C]).is_err() {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(65));
+        let seq_after = unsafe { GetClipboardSequenceNumber() };
+        if seq_after == seq_before {
+            return None;
+        }
+
+        let captured = read_clipboard_unicode_text().filter(|s| !s.trim().is_empty());
+        if let Some(prev) = previous {
+            let _ = write_clipboard_unicode_text(&prev);
+        } else {
+            unsafe {
+                if OpenClipboard(None).is_ok() {
+                    let _ = EmptyClipboard();
+                    let _ = CloseClipboard();
+                }
+            }
+        }
+        captured
     }
 }
 

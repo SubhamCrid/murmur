@@ -31,7 +31,7 @@ pub enum MoonshineError {
     NotLoaded,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum MoonshineArch {
     TinyStreaming,
     #[default]
@@ -143,6 +143,10 @@ impl MoonshineRuntime {
         if let Ok(cwd) = std::env::current_dir() {
             candidates.push(cwd.clone());
             candidates.push(cwd.join("vendor").join("moonshine").join("windows-x86_64"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let base = PathBuf::from(local).join("Murmur");
+            candidates.push(base.join("vendor").join("moonshine").join("windows-x86_64"));
         }
 
         candidates

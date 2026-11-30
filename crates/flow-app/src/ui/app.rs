@@ -1,6 +1,9 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use audio_capture::vad::VadSegmenter;
@@ -9,11 +12,14 @@ use eframe::egui;
 use egui::{Color32, RichText};
 use flow_core::pipe_win::send_ipc_request;
 use flow_core::{
-    AppRule, AppSettings, BarDockEdge, BarVisibility, DaemonStatus, DictationMode, DictionaryEntry,
-    HistoryEntry, HistoryStats, IpcRequest, IpcResponse, NoteEntry, RamPolicy, SnippetEntry,
-    Storage, TonePreset, UiTheme, is_valid_model_dir,
+    AppRule, AppSettings, BarDockEdge, BarVisibility, CatalogTarget, DaemonStatus, DictationMode,
+    DictionaryEntry, DownloadProgress, HistoryEntry, HistoryStats, InstallOutcome, IpcRequest,
+    IpcResponse, NoteEntry, RamPolicy, RefinerMode, SnippetEntry, Storage, TonePreset,
+    UiTheme, install_catalog_target, is_valid_model_dir, scan_llm_models, speech_display_name,
+    speech_est_active_ram_mb, speech_est_disk_mb, speech_fits_300mb_budget, speech_tagline,
+    total_local_assets_disk_mb, uninstall_catalog_target, writable_storage_root,
 };
-use moonshine_ffi::MoonshineRuntime;
+use moonshine_ffi::{MoonshineArch, MoonshineRuntime};
 use os_bridge::{HotkeyBinding, HotkeyRecorder, HotkeyTriggerMode, PasteShortcut, RecordOutcome};
 
 use crate::ui::theme::{
@@ -46,6 +52,24 @@ enum SettingsSection {
 enum HistoryFilter {
     All,
     Starred,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotkeySlot {
+    Dictation,
+    Command,
+}
+
+enum InstallEvent {
+    Progress(DownloadProgress),
+    Done(InstallOutcome),
+}
+
+struct ActiveInstallJob {
+    target: CatalogTarget,
+    cancel: Arc<AtomicBool>,
+    rx: mpsc::Receiver<InstallEvent>,
+    progress: Option<DownloadProgress>,
 }
 
 pub struct MurmurHub {
@@ -103,8 +127,10 @@ pub struct MurmurHub {
     custom_model_input: String,
     custom_lib_input: String,
 
-    capturing_hotkey: bool,
+    capturing_hotkey: Option<HotkeySlot>,
     hotkey_recorder: HotkeyRecorder,
+    active_install: Option<ActiveInstallJob>,
+    confirm_uninstall: Option<CatalogTarget>,
     mic_test_session: Option<CaptureSession>,
     mic_test_error: Option<String>,
     mic_test_level: f32,
@@ -166,8 +192,10 @@ impl MurmurHub {
             edit_rule: None,
             custom_model_input: String::new(),
             custom_lib_input: String::new(),
-            capturing_hotkey: false,
+            capturing_hotkey: None,
             hotkey_recorder: HotkeyRecorder::default(),
+            active_install: None,
+            confirm_uninstall: None,
             mic_test_session: None,
             mic_test_error: None,
             mic_test_level: 0.0,
@@ -271,6 +299,7 @@ impl MurmurHub {
     }
 
     fn save_settings(&mut self, ctx: &egui::Context) {
+        self.settings.validate_installed_models();
         self.last_resolved_dark = resolve_is_dark(self.settings.theme);
         apply_theme(ctx, self.settings.theme);
         if self
@@ -295,10 +324,90 @@ impl MurmurHub {
             self.last_refresh = Instant::now() - Duration::from_secs(2);
         }
     }
+
+    fn start_install(&mut self, target: CatalogTarget) {
+        if self.active_install.is_some() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("murmur-model-install".into())
+            .spawn(move || {
+                let outcome = install_catalog_target(target, &cancel_bg, |prog| {
+                    let _ = tx.send(InstallEvent::Progress(prog));
+                });
+                let _ = tx.send(InstallEvent::Done(outcome));
+            })
+            .ok();
+        self.active_install = Some(ActiveInstallJob {
+            target,
+            cancel,
+            rx,
+            progress: None,
+        });
+    }
+
+    fn poll_install(&mut self, ctx: &egui::Context) {
+        let mut finished: Option<InstallOutcome> = None;
+        if let Some(job) = self.active_install.as_mut() {
+            while let Ok(ev) = job.rx.try_recv() {
+                match ev {
+                    InstallEvent::Progress(p) => job.progress = Some(p),
+                    InstallEvent::Done(outcome) => finished = Some(outcome),
+                }
+            }
+        }
+        if let Some(outcome) = finished {
+            self.active_install = None;
+            match outcome {
+                InstallOutcome::Completed(target) => {
+                    match target {
+                        CatalogTarget::Speech(arch) => {
+                            self.settings.moonshine_arch = arch;
+                        }
+                        CatalogTarget::Llm(id) => {
+                            self.settings.llm_model = Some(id);
+                            if self.settings.refiner_mode == RefinerMode::RuleBased {
+                                self.settings.refiner_mode = RefinerMode::SmartAuto;
+                            }
+                        }
+                    }
+                    self.save_settings(ctx);
+                    self.set_toast(format!("Installed {}", target.display_name()));
+                }
+                InstallOutcome::Cancelled(_) => {
+                    self.set_toast("Download cancelled");
+                }
+                InstallOutcome::Failed(_, err) => {
+                    self.set_toast(format!("Install failed: {err}"));
+                }
+            }
+        }
+    }
+
+    fn uninstall_target(&mut self, target: CatalogTarget, ctx: &egui::Context) {
+        let _ = self.ipc_call(IpcRequest::UnloadAllWorkers);
+        std::thread::sleep(Duration::from_millis(80));
+        match uninstall_catalog_target(target, true) {
+            Ok(()) => {
+                self.settings.validate_installed_models();
+                self.save_settings(ctx);
+                self.set_toast(format!("Uninstalled {}", target.display_name()));
+            }
+            Err(e) => {
+                self.set_toast(format!("Uninstall failed: {e}"));
+            }
+        }
+        self.confirm_uninstall = None;
+    }
 }
 
 impl eframe::App for MurmurHub {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_install(ctx);
+
         if self.last_refresh.elapsed() >= Duration::from_secs(2) {
             let now_dark = resolve_is_dark(self.settings.theme);
             if now_dark != self.last_resolved_dark {
@@ -319,19 +428,28 @@ impl eframe::App for MurmurHub {
             self.last_refresh = Instant::now();
         }
 
-        if self.capturing_hotkey {
-            match self.hotkey_recorder.poll(&self.settings.hotkey) {
+        if let Some(slot) = self.capturing_hotkey {
+            let current = match slot {
+                HotkeySlot::Dictation => &self.settings.hotkey,
+                HotkeySlot::Command => &self.settings.command_hotkey,
+            };
+            match self.hotkey_recorder.poll(current) {
                 RecordOutcome::Cancelled => {
-                    self.capturing_hotkey = false;
+                    self.capturing_hotkey = None;
                 }
                 RecordOutcome::Captured(new_binding) => {
-                    self.settings.hotkey = new_binding;
-                    self.capturing_hotkey = false;
+                    match slot {
+                        HotkeySlot::Dictation => self.settings.hotkey = new_binding,
+                        HotkeySlot::Command => self.settings.command_hotkey = new_binding,
+                    }
+                    self.capturing_hotkey = None;
                     self.save_settings(ctx);
                 }
                 RecordOutcome::Pending => {}
             }
             ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.active_install.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(60));
         } else if let Some(sess) = self.mic_test_session.as_mut() {
             let mut buf = Vec::with_capacity(1024);
             sess.drain_into(&mut buf);
@@ -552,6 +670,38 @@ impl MurmurHub {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if primary_button(ui, "Start Service", p).clicked() {
                             self.start_daemon_process();
+                        }
+                    });
+                });
+            });
+        }
+
+        let any_speech_ready = self.settings.scan_installed_models().iter().any(|m| m.available)
+            && dll_dir_present(&self.settings);
+        if !any_speech_ready {
+            ui.add_space(10.0);
+            banner_card(ui, p, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("No offline speech model installed yet — install a starter pack (100% local).")
+                            .size(13.0)
+                            .color(p.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let busy = self.active_install.is_some();
+                        if secondary_button(ui, "Models & Memory", p).clicked() {
+                            self.tab = NavTab::Settings;
+                            self.settings_section = SettingsSection::EngineRam;
+                        }
+                        if !busy
+                            && primary_button(ui, "Install Recommended (~136 MB)", p).clicked()
+                        {
+                            self.start_install(CatalogTarget::Speech(MoonshineArch::SmallStreaming));
+                        }
+                        if !busy
+                            && secondary_button(ui, "Ultra-Light (~43 MB)", p).clicked()
+                        {
+                            self.start_install(CatalogTarget::Speech(MoonshineArch::TinyStreaming));
                         }
                     });
                 });
@@ -1598,7 +1748,7 @@ impl MurmurHub {
                 (SettingsSection::General, "General"),
                 (SettingsSection::BarAppearance, "Floating Bar & Theme"),
                 (SettingsSection::Audio, "Audio"),
-                (SettingsSection::EngineRam, "Engine & Memory"),
+                (SettingsSection::EngineRam, "Models & Memory"),
             ],
             p,
         );
@@ -1616,31 +1766,72 @@ impl MurmurHub {
                     ui.add_space(10.0);
                     ui.horizontal_wrapped(|ui| {
                         keycap_badge(ui, &self.settings.hotkey.display_label(), p);
-                        let lbl = if self.capturing_hotkey {
+                        let capturing_dict = self.capturing_hotkey == Some(HotkeySlot::Dictation);
+                        let lbl = if capturing_dict {
                             "Press shortcut (Esc cancels)..."
                         } else {
                             "Record shortcut"
                         };
                         if primary_button(ui, lbl, p).clicked() {
-                            self.capturing_hotkey = !self.capturing_hotkey;
-                            if self.capturing_hotkey {
+                            self.capturing_hotkey = if capturing_dict {
+                                None
+                            } else {
                                 self.hotkey_recorder.reset();
-                            }
+                                Some(HotkeySlot::Dictation)
+                            };
                         }
                         if secondary_button(ui, "Right Alt", p).clicked() {
-                            self.set_preset_hotkey(0xA5, false, false, false, false, ctx);
+                            self.set_preset_hotkey(HotkeySlot::Dictation, 0xA5, false, false, false, false, false, ctx);
                         }
                         if secondary_button(ui, "Left Alt", p).clicked() {
-                            self.set_preset_hotkey(0xA4, false, false, false, false, ctx);
+                            self.set_preset_hotkey(HotkeySlot::Dictation, 0xA4, false, false, false, false, false, ctx);
                         }
                         if secondary_button(ui, "Ctrl + Win", p).clicked() {
-                            self.set_preset_hotkey(0x5B, true, false, false, false, ctx);
+                            self.set_preset_hotkey(HotkeySlot::Dictation, 0x5B, true, false, false, false, false, ctx);
                         }
                         if secondary_button(ui, "Caps Lock", p).clicked() {
-                            self.set_preset_hotkey(0x14, false, false, false, false, ctx);
+                            self.set_preset_hotkey(HotkeySlot::Dictation, 0x14, false, false, false, false, false, ctx);
                         }
                         if secondary_button(ui, "F9", p).clicked() {
-                            self.set_preset_hotkey(0x78, false, false, false, false, ctx);
+                            self.set_preset_hotkey(HotkeySlot::Dictation, 0x78, false, false, false, false, false, ctx);
+                        }
+                    });
+
+                    divider(ui, p);
+                    ui.label(RichText::new("Command Mode Hotkey").size(15.0).strong());
+                    ui.label(
+                        RichText::new("Transforms highlighted text in-place (or writes from a prompt when nothing is selected).")
+                            .size(12.5)
+                            .color(p.text_muted),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        keycap_badge(ui, &self.settings.command_hotkey.display_label(), p);
+                        let capturing_cmd = self.capturing_hotkey == Some(HotkeySlot::Command);
+                        let lbl = if capturing_cmd {
+                            "Press shortcut (Esc cancels)..."
+                        } else {
+                            "Record command shortcut"
+                        };
+                        if secondary_button(ui, lbl, p).clicked() {
+                            self.capturing_hotkey = if capturing_cmd {
+                                None
+                            } else {
+                                self.hotkey_recorder.reset();
+                                Some(HotkeySlot::Command)
+                            };
+                        }
+                        if subtle_button(ui, "Right Alt + Space", p, false).clicked() {
+                            self.set_preset_hotkey(HotkeySlot::Command, 0x20, false, false, true, true, false, ctx);
+                        }
+                        if subtle_button(ui, "Ctrl + Alt + Space", p, false).clicked() {
+                            self.set_preset_hotkey(HotkeySlot::Command, 0x20, true, false, true, false, false, ctx);
+                        }
+                        if subtle_button(ui, "Right Ctrl", p, false).clicked() {
+                            self.set_preset_hotkey(HotkeySlot::Command, 0xA3, false, false, false, false, false, ctx);
+                        }
+                        if subtle_button(ui, "F10", p, false).clicked() {
+                            self.set_preset_hotkey(HotkeySlot::Command, 0x79, false, false, false, false, false, ctx);
                         }
                     });
 
@@ -1946,26 +2137,103 @@ impl MurmurHub {
             }
 
             SettingsSection::EngineRam => {
+                let total_rss =
+                    self.status.daemon_rss_mb + self.status.worker_rss_mb + self.status.llm_rss_mb;
+                let disk_mb = total_local_assets_disk_mb();
+
+                // 1. Live Memory Budget & Storage Overview
                 card(ui, p, |ui| {
-                    ui.label(RichText::new("Installed Speech Models (English)").size(15.0).strong());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("Live Memory Budget").size(15.0).strong());
+                            ui.label(
+                                RichText::new("Targets: < 100 MB at idle · < 300 MB under active use · 100% local (gitignored).")
+                                    .size(12.0)
+                                    .color(p.text_muted),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let budget_ok = total_rss <= 300.0;
+                            let idle_ok = !self.status.worker_running
+                                && !self.status.llm_worker_running
+                                && total_rss <= 100.0;
+                            if idle_ok {
+                                pill_badge(ui, "Idle < 100 MB ✓", p.mint_soft, p.mint);
+                            } else if budget_ok {
+                                pill_badge(ui, "Active < 300 MB ✓", p.mint_soft, p.mint);
+                            } else {
+                                pill_badge(ui, "Over 300 MB", p.danger_soft, p.danger);
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                    let frac = (total_rss / 300.0).clamp(0.0, 1.0) as f32;
+                    ui.add(
+                        egui::ProgressBar::new(frac).text(format!(
+                            "Total: {:.1} / 300 MB (Daemon {:.1} · Speech {:.1} · AI {:.1})",
+                            total_rss,
+                            self.status.daemon_rss_mb,
+                            self.status.worker_rss_mb,
+                            self.status.llm_rss_mb
+                        )),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Disk used: {disk_mb:.0} MB · Folder: {}",
+                                writable_storage_root().join("models").display()
+                            ))
+                            .size(12.0)
+                            .color(p.text_muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if self.status.worker_running || self.status.llm_worker_running {
+                                if secondary_button(ui, "Unload All Workers", p).clicked() {
+                                    let _ = self.ipc_call(IpcRequest::UnloadAllWorkers);
+                                }
+                            } else if secondary_button(ui, "Warm Speech Worker", p).clicked() {
+                                let _ = self.ipc_call(IpcRequest::WarmWorker);
+                            }
+                            if subtle_button(ui, "Open models folder", p, false).clicked() {
+                                let dir = writable_storage_root().join("models");
+                                let _ = std::fs::create_dir_all(&dir);
+                                let _ = Command::new("explorer.exe").arg(dir).spawn();
+                            }
+                        });
+                    });
+                });
+
+                ui.add_space(12.0);
+
+                // 2. Speech Recognition Models (Installed-only selection + Install/Uninstall)
+                card(ui, p, |ui| {
+                    ui.label(RichText::new("Speech Recognition Models (Required)").size(15.0).strong());
                     ui.label(
-                        RichText::new("Detected locally on disk — zero cloud uploads.")
+                        RichText::new("Only installed models can be selected. Speech runs 100% locally via Moonshine.")
                             .size(12.0)
                             .color(p.text_muted),
                     );
                     ui.add_space(8.0);
 
-                    for info in self.settings.scan_installed_models() {
-                        let is_selected = self.settings.moonshine_arch == info.arch;
-                        ui.horizontal(|ui| {
-                            if ui
-                                .radio(is_selected, info.arch.display_name())
-                                .clicked()
-                                && info.available
-                            {
-                                self.settings.moonshine_arch = info.arch;
-                                self.save_settings(ctx);
-                            }
+                    let speech_models = self.settings.scan_installed_models();
+                    for info in speech_models {
+                        let target = CatalogTarget::Speech(info.arch);
+                        let is_selected = info.available && self.settings.moonshine_arch == info.arch;
+                        let fits_budget = speech_fits_300mb_budget(info.arch);
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_enabled_ui(info.available, |ui| {
+                                if ui
+                                    .radio(is_selected, speech_display_name(info.arch))
+                                    .clicked()
+                                    && info.available
+                                {
+                                    self.settings.moonshine_arch = info.arch;
+                                    self.save_settings(ctx);
+                                }
+                            });
+
                             if info.available {
                                 pill_badge(
                                     ui,
@@ -1974,20 +2242,220 @@ impl MurmurHub {
                                     p.mint,
                                 );
                             } else {
-                                pill_badge(ui, "Not downloaded", p.danger_soft, p.danger);
+                                pill_badge(
+                                    ui,
+                                    &format!("Not installed · ~{:.0} MB", speech_est_disk_mb(info.arch)),
+                                    p.bg_subtle,
+                                    p.text_muted,
+                                );
+                            }
+
+                            if !fits_budget {
+                                pill_badge(ui, ">300 MB RAM", p.danger_soft, p.danger);
+                            } else {
+                                pill_badge(
+                                    ui,
+                                    &format!("~{} MB RAM", speech_est_active_ram_mb(info.arch)),
+                                    p.bg_subtle,
+                                    p.text_secondary,
+                                );
+                            }
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                self.render_catalog_actions(ui, target, info.available, ctx, p);
+                            });
+                        });
+                        ui.label(
+                            RichText::new(format!("   {}", speech_tagline(info.arch)))
+                                .size(11.8)
+                                .color(p.text_muted),
+                        );
+                        self.render_target_progress(ui, target);
+                        ui.add_space(6.0);
+                    }
+                });
+
+                ui.add_space(12.0);
+
+                // 3. Local AI Refiner & Command Mode Models
+                card(ui, p, |ui| {
+                    ui.label(RichText::new("Local AI Refiner & Command Mode (Optional)").size(15.0).strong());
+                    ui.label(
+                        RichText::new("Polishes grammar, formats spoken lists, and powers AI Command Mode rewrites. Installing an AI model also provisions the local llama.cpp CPU engine (~24 MB).")
+                            .size(12.0)
+                            .color(p.text_muted),
+                    );
+                    ui.add_space(8.0);
+
+                    let llm_models = scan_llm_models();
+                    let any_llm_ready = llm_models
+                        .iter()
+                        .any(|m| m.available && m.runtime_available);
+
+                    for mode in [
+                        RefinerMode::RuleBased,
+                        RefinerMode::SmartAuto,
+                        RefinerMode::AlwaysAi,
+                    ] {
+                        let enabled = mode == RefinerMode::RuleBased || any_llm_ready;
+                        ui.add_enabled_ui(enabled, |ui| {
+                            if ui
+                                .radio_value(
+                                    &mut self.settings.refiner_mode,
+                                    mode,
+                                    format!("{} — {}", mode.display_name(), mode.description()),
+                                )
+                                .changed()
+                            {
+                                self.save_settings(ctx);
                             }
                         });
                     }
 
+                    if !any_llm_ready {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Install a Local AI model below to unlock Smart Auto, Always AI, and AI Command Mode.")
+                                .size(12.0)
+                                .color(p.accent),
+                        );
+                    } else {
+                        ui.add_space(6.0);
+                        setting_row(
+                            ui,
+                            "Enforce 300 MB active RAM cap",
+                            "Auto-unloads Moonshine Small before running AI so peak RAM stays under 300 MB",
+                            p,
+                            |ui| {
+                                if toggle_switch(ui, &mut self.settings.enforce_300mb_cap, p)
+                                    .changed()
+                                {
+                                    self.save_settings(ctx);
+                                }
+                            },
+                        );
+                    }
+
                     divider(ui, p);
-                    ui.label(RichText::new("Custom Paths (Optional)").size(13.5).strong());
+                    for info in llm_models {
+                        let target = CatalogTarget::Llm(info.id);
+                        let ready = info.available && info.runtime_available;
+                        let is_selected = ready && self.settings.llm_model == Some(info.id);
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_enabled_ui(ready, |ui| {
+                                if ui
+                                    .radio(is_selected, info.id.display_name())
+                                    .clicked()
+                                    && ready
+                                {
+                                    self.settings.llm_model = Some(info.id);
+                                    if self.settings.refiner_mode == RefinerMode::RuleBased {
+                                        self.settings.refiner_mode = RefinerMode::SmartAuto;
+                                    }
+                                    self.save_settings(ctx);
+                                }
+                            });
+
+                            if ready {
+                                pill_badge(
+                                    ui,
+                                    &format!("Installed · {:.0} MB", info.size_mb),
+                                    p.mint_soft,
+                                    p.mint,
+                                );
+                            } else if info.available && !info.runtime_available {
+                                pill_badge(ui, "Engine missing (reinstall)", p.danger_soft, p.danger);
+                            } else {
+                                pill_badge(
+                                    ui,
+                                    &format!("Not installed · ~{:.0} MB", info.id.est_disk_mb()),
+                                    p.bg_subtle,
+                                    p.text_muted,
+                                );
+                            }
+
+                            pill_badge(
+                                ui,
+                                &format!("~{} MB RAM", info.id.est_active_ram_mb()),
+                                p.bg_subtle,
+                                p.text_secondary,
+                            );
+                            if info.id.supports_coresident_with_tiny() {
+                                pill_badge(ui, "Co-exists w/ Tiny", p.mint_soft, p.mint);
+                            } else {
+                                pill_badge(ui, "Auto-swaps (<300 MB)", p.bg_subtle, p.text_secondary);
+                            }
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                self.render_catalog_actions(ui, target, info.available, ctx, p);
+                            });
+                        });
+                        ui.label(
+                            RichText::new(format!("   {}", info.id.tagline()))
+                                .size(11.8)
+                                .color(p.text_muted),
+                        );
+                        self.render_target_progress(ui, target);
+                        ui.add_space(6.0);
+                    }
+                });
+
+                ui.add_space(12.0);
+
+                // 4. Memory Policy & Custom Overrides
+                card(ui, p, |ui| {
+                    ui.label(RichText::new("Memory & Speed Policy").size(15.0).strong());
+                    ui.add_space(6.0);
+                    for (policy, title, desc) in [
+                        (
+                            RamPolicy::Hybrid,
+                            "Eco-Async (Recommended)",
+                            "Unloads after idle cooldown (<30 MB idle); warms Moonshine in background while you speak.",
+                        ),
+                        (
+                            RamPolicy::UltraLowRam,
+                            "Immediate Unload",
+                            "Frees STT & AI workers immediately after every paste (<30 MB idle).",
+                        ),
+                        (
+                            RamPolicy::AlwaysWarm,
+                            "Always Warm",
+                            "Keeps STT loaded continuously for zero cold start (uses >100 MB idle with Small).",
+                        ),
+                    ] {
+                        if ui
+                            .radio_value(
+                                &mut self.settings.ram_policy,
+                                policy,
+                                format!("{title} — {desc}"),
+                            )
+                            .changed()
+                        {
+                            self.save_settings(ctx);
+                        }
+                    }
+
+                    if self.settings.ram_policy == RamPolicy::Hybrid
+                        && ui
+                            .add(
+                                egui::Slider::new(&mut self.settings.idle_unload_secs, 10..=300)
+                                    .text("Idle unload cooldown (sec)"),
+                            )
+                            .drag_stopped()
+                    {
+                        self.save_settings(ctx);
+                    }
+
+                    divider(ui, p);
+                    ui.label(RichText::new("Custom Paths (Optional Override)").size(13.5).strong());
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label("Model dir:");
+                        ui.label("Speech dir:");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.custom_model_input)
                                 .hint_text("Auto-detected from models/")
-                                .desired_width(340.0),
+                                .desired_width(320.0),
                         );
                         if secondary_button(ui, "Apply", p).clicked() {
                             let trimmed = self.custom_model_input.trim();
@@ -2011,7 +2479,7 @@ impl MurmurHub {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.custom_lib_input)
                                 .hint_text("Auto-detected from vendor/")
-                                .desired_width(340.0),
+                                .desired_width(320.0),
                         );
                         if secondary_button(ui, "Apply", p).clicked() {
                             let trimmed = self.custom_lib_input.trim();
@@ -2031,78 +2499,6 @@ impl MurmurHub {
                         }
                     });
                 });
-
-                ui.add_space(12.0);
-                card(ui, p, |ui| {
-                    ui.label(RichText::new("Memory Policy").size(15.0).strong());
-                    ui.add_space(6.0);
-                    for (policy, title, desc) in [
-                        (
-                            RamPolicy::Hybrid,
-                            "Hybrid (Recommended)",
-                            "Keeps worker warm for instant start; unloads after idle timeout.",
-                        ),
-                        (
-                            RamPolicy::UltraLowRam,
-                            "Ultra-Low RAM",
-                            "Unloads worker immediately after every paste (~14 MB idle).",
-                        ),
-                        (
-                            RamPolicy::AlwaysWarm,
-                            "Always Warm",
-                            "Keeps worker loaded continuously with zero idle unload.",
-                        ),
-                    ] {
-                        if ui
-                            .radio_value(
-                                &mut self.settings.ram_policy,
-                                policy,
-                                format!("{title} — {desc}"),
-                            )
-                            .changed()
-                        {
-                            self.save_settings(ctx);
-                        }
-                    }
-
-                    if self.settings.ram_policy == RamPolicy::Hybrid
-                        && ui
-                            .add(
-                                egui::Slider::new(&mut self.settings.idle_unload_secs, 30..=1800)
-                                    .text("Idle unload (sec)"),
-                            )
-                            .drag_stopped()
-                    {
-                        self.save_settings(ctx);
-                    }
-
-                    divider(ui, p);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "Live footprint: Daemon {:.1} MB · Worker {:.1} MB ({})",
-                                self.status.daemon_rss_mb,
-                                self.status.worker_rss_mb,
-                                if self.status.worker_running {
-                                    "warm"
-                                } else {
-                                    "unloaded"
-                                }
-                            ))
-                            .size(12.5)
-                            .color(p.text_muted),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if self.status.worker_running {
-                                if secondary_button(ui, "Unload worker", p).clicked() {
-                                    let _ = self.ipc_call(IpcRequest::UnloadWorker);
-                                }
-                            } else if secondary_button(ui, "Warm up worker", p).clicked() {
-                                let _ = self.ipc_call(IpcRequest::WarmWorker);
-                            }
-                        });
-                    });
-                });
             }
         }
     }
@@ -2119,14 +2515,17 @@ impl MurmurHub {
             ui.label(RichText::new("Controls & Voice Commands").size(15.0).strong());
             ui.add_space(10.0);
             let hk = self.settings.hotkey.display_label();
+            let cmd_hk = self.settings.command_hotkey.display_label();
             let controls = [
                 (format!("Hold {hk}"), "Push-to-Talk: speak while holding, release to paste"),
                 (format!("Tap {hk}"), "Hands-free Toggle: tap once to start, tap again to stop"),
+                (format!("Hold/Tap {cmd_hk}"), "Command Mode: transform highlighted text (or generate at cursor)"),
                 ("Esc (while listening)".into(), "Cancel dictation cleanly and restore audio"),
                 ("Click × or ✓ on Bar".into(), "Cancel or confirm active dictation directly"),
                 ("Drag Floating Bar".into(), "Drag to Bottom, Top, Left, or Right screen edge"),
                 ("Right-click Bar".into(), "Snooze for 1 hour, switch dock mode, pause, or quit"),
                 ("\"scratch that\" / \"wait no ...\"".into(), "Resolve spoken self-corrections before pasting"),
+                ("\"new line\" / \"bullet point\"".into(), "Insert formatting directly while speaking"),
                 ("\"insert <cue>\"".into(), "Expand a saved snippet directly into the active field"),
             ];
             for (k, desc) in controls {
@@ -2176,26 +2575,108 @@ impl MurmurHub {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn set_preset_hotkey(
         &mut self,
+        slot: HotkeySlot,
         vk: u32,
         ctrl: bool,
         shift: bool,
         alt: bool,
+        right_alt_only: bool,
         win: bool,
         ctx: &egui::Context,
     ) {
-        self.settings.hotkey = HotkeyBinding {
+        let current = match slot {
+            HotkeySlot::Dictation => &self.settings.hotkey,
+            HotkeySlot::Command => &self.settings.command_hotkey,
+        };
+        let next = HotkeyBinding {
             key_vk: vk,
             ctrl,
             shift,
             alt,
+            right_alt_only,
             win,
-            ptt_hold_threshold_ms: self.settings.hotkey.ptt_hold_threshold_ms,
-            trigger_mode: self.settings.hotkey.trigger_mode,
+            ptt_hold_threshold_ms: current.ptt_hold_threshold_ms,
+            trigger_mode: current.trigger_mode,
         };
-        self.capturing_hotkey = false;
+        match slot {
+            HotkeySlot::Dictation => self.settings.hotkey = next,
+            HotkeySlot::Command => self.settings.command_hotkey = next,
+        }
+        self.capturing_hotkey = None;
         self.save_settings(ctx);
+    }
+
+    fn render_catalog_actions(
+        &mut self,
+        ui: &mut egui::Ui,
+        target: CatalogTarget,
+        installed: bool,
+        ctx: &egui::Context,
+        p: &Palette,
+    ) {
+        let is_this_installing = self
+            .active_install
+            .as_ref()
+            .is_some_and(|j| j.target == target);
+        let any_installing = self.active_install.is_some();
+
+        if is_this_installing {
+            if subtle_button(ui, "Cancel", p, true).clicked()
+                && let Some(job) = &self.active_install
+            {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
+
+        if installed {
+            if self.confirm_uninstall == Some(target) {
+                if subtle_button(ui, "Keep", p, false).clicked() {
+                    self.confirm_uninstall = None;
+                }
+                if subtle_button(ui, "Confirm Remove", p, true).clicked() {
+                    self.uninstall_target(target, ctx);
+                }
+            } else if subtle_button(ui, "Uninstall", p, true).clicked() {
+                self.confirm_uninstall = Some(target);
+            }
+        } else {
+            ui.add_enabled_ui(!any_installing, |ui| {
+                if secondary_button(ui, "Install", p).clicked() {
+                    self.start_install(target);
+                }
+            });
+        }
+    }
+
+    fn render_target_progress(&self, ui: &mut egui::Ui, target: CatalogTarget) {
+        let Some(job) = &self.active_install else {
+            return;
+        };
+        if job.target != target {
+            return;
+        }
+        let (frac, label) = match &job.progress {
+            Some(prog) if prog.total_bytes > 0 => {
+                let f = (prog.downloaded_bytes as f32 / prog.total_bytes as f32).clamp(0.0, 1.0);
+                let dl_mb = prog.downloaded_bytes as f64 / (1024.0 * 1024.0);
+                let tot_mb = prog.total_bytes as f64 / (1024.0 * 1024.0);
+                (
+                    f,
+                    format!(
+                        "{} · {dl_mb:.1} / {tot_mb:.1} MB ({:.1} MB/s)",
+                        prog.stage, prog.speed_mbps
+                    ),
+                )
+            }
+            Some(prog) => (0.25, prog.stage.clone()),
+            None => (0.1, "Connecting...".to_string()),
+        };
+        ui.add_space(4.0);
+        ui.add(egui::ProgressBar::new(frac).text(label));
     }
 }
 

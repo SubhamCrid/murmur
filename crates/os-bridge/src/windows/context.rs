@@ -52,6 +52,10 @@ impl ContextProvider for WindowsContextProvider {
         unsafe { read_uia_preceding_text() }
     }
 
+    fn read_selected_text(&self) -> Option<String> {
+        unsafe { read_uia_selected_text() }
+    }
+
     fn foreground_window_id(&self) -> isize {
         unsafe { GetForegroundWindow().0 as isize }
     }
@@ -184,6 +188,40 @@ unsafe fn read_uia_preceding_text() -> PrecedingTextProbe {
     }
 
     result.unwrap_or(PrecedingTextProbe::Unknown)
+}
+
+unsafe fn read_uia_selected_text() -> Option<String> {
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let should_uninit = com_hr.is_ok();
+
+    let result = (|| -> windows::core::Result<Option<String>> {
+        let uia: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
+        let focused = unsafe { uia.GetFocusedElement()? };
+        if unsafe { focused.CurrentIsPassword() }.is_ok_and(|b| b.as_bool()) {
+            return Ok(None);
+        }
+
+        if let Ok(pattern_unk) = unsafe { focused.GetCurrentPattern(UIA_TextPatternId) }
+            && let Ok(text_pattern) = pattern_unk.cast::<IUIAutomationTextPattern>()
+            && let Ok(ranges) = unsafe { text_pattern.GetSelection() }
+            && unsafe { ranges.Length() }.unwrap_or(0) > 0
+            && let Ok(first) = unsafe { ranges.GetElement(0) }
+        {
+            let bstr = unsafe { first.GetText(-1)? };
+            let text = bstr.to_string();
+            if !text.trim().is_empty() {
+                return Ok(Some(text));
+            }
+        }
+        Ok(None)
+    })();
+
+    if should_uninit {
+        unsafe { CoUninitialize() };
+    }
+
+    result.ok().flatten()
 }
 
 unsafe fn acquire_caret_or_selection_range(

@@ -9,8 +9,10 @@ pub struct DaemonStatus {
     pub state_label: String,
     pub paused: bool,
     pub worker_running: bool,
+    pub llm_worker_running: bool,
     pub daemon_rss_mb: f64,
     pub worker_rss_mb: f64,
+    pub llm_rss_mb: f64,
     pub total_dictations: usize,
     pub total_words: usize,
     pub weekly_words: usize,
@@ -18,6 +20,7 @@ pub struct DaemonStatus {
     pub avg_total_ms: i64,
     pub bar_snoozed_secs: Option<u64>,
     pub active_model_ready: bool,
+    pub active_llm_ready: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -29,6 +32,7 @@ pub enum IpcRequest {
     ClearBarSnooze,
     WarmWorker,
     UnloadWorker,
+    UnloadAllWorkers,
     ListHistory {
         search: String,
         starred_only: bool,

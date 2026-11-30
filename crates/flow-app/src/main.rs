@@ -32,12 +32,14 @@ fn main() {
             match flow_core::pipe_win::send_ipc_request(&flow_core::IpcRequest::GetStatus) {
                 Ok(flow_core::IpcResponse::Status(s)) => {
                     println!(
-                        "Murmur Daemon: {} | Worker: {} | RAM: {:.1} MB (Daemon {:.1} + Worker {:.1})",
+                        "Murmur Daemon: {} | STT: {} | AI: {} | RAM: {:.1} MB (Daemon {:.1} + STT {:.1} + AI {:.1})",
                         s.state_label,
-                        if s.worker_running { "warm" } else { "idle-unloaded" },
-                        s.daemon_rss_mb + s.worker_rss_mb,
+                        if s.worker_running { "warm" } else { "unloaded" },
+                        if s.llm_worker_running { "warm" } else { "unloaded" },
+                        s.daemon_rss_mb + s.worker_rss_mb + s.llm_rss_mb,
                         s.daemon_rss_mb,
                         s.worker_rss_mb,
+                        s.llm_rss_mb,
                     );
                 }
                 _ => println!("Murmur daemon is not running."),

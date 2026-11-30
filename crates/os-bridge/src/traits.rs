@@ -39,6 +39,8 @@ pub struct HotkeyBinding {
     pub ctrl: bool,
     pub shift: bool,
     pub alt: bool,
+    #[serde(default)]
+    pub right_alt_only: bool,
     pub win: bool,
     pub ptt_hold_threshold_ms: u64,
     #[serde(default)]
@@ -52,6 +54,7 @@ impl Default for HotkeyBinding {
             ctrl: false,
             shift: false,
             alt: false,
+            right_alt_only: false,
             win: false,
             ptt_hold_threshold_ms: 250,
             trigger_mode: HotkeyTriggerMode::Hybrid,
@@ -69,7 +72,11 @@ impl HotkeyBinding {
             parts.push("Shift".to_string());
         }
         if self.alt {
-            parts.push("Alt".to_string());
+            parts.push(if self.right_alt_only {
+                "Right Alt".to_string()
+            } else {
+                "Alt".to_string()
+            });
         }
         if self.win {
             parts.push("Win".to_string());
@@ -127,6 +134,8 @@ pub fn vk_display_name(vk: u32) -> String {
 pub enum HotkeyEvent {
     StartDictation,
     StopDictation,
+    StartCommand,
+    StopCommand,
     CancelDictation,
 }
 
@@ -170,6 +179,9 @@ pub trait ContextProvider: Send + Sync {
     fn read_preceding_text(&self) -> PrecedingTextProbe {
         PrecedingTextProbe::Unknown
     }
+    fn read_selected_text(&self) -> Option<String> {
+        None
+    }
     fn foreground_window_id(&self) -> isize {
         0
     }
@@ -182,6 +194,10 @@ pub trait TextInjector: Send + Sync {
         shortcut: PasteShortcut,
         restore_delay_ms: u64,
     ) -> Result<(), OsError>;
+
+    fn capture_selection_via_copy(&self) -> Option<String> {
+        None
+    }
 }
 
 #[cfg(test)]

@@ -1,12 +1,14 @@
 <#
 .SYNOPSIS
-    Downloads Moonshine Voice v0.1.6 (Windows x86_64 DLLs + Tiny & Small Streaming ORT models).
+    Downloads Moonshine Voice v0.1.6 (Windows x86_64 DLLs + Streaming ORT models)
+    and optional local GGUF LLMs + llama.cpp CPU runtime.
     Artifacts are gitignored and never committed.
 #>
 [CmdletBinding()]
 param(
     [string]$MoonshineVersion = "0.1.6",
-    [switch]$IncludeMedium
+    [switch]$IncludeMedium,
+    [switch]$IncludeLlmUltraLight
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,6 +19,7 @@ $MsTinyDir = Join-Path $ModelsDir "moonshine-tiny-streaming-en"
 $MsSmallDir = Join-Path $ModelsDir "moonshine-small-streaming-en"
 $MsMediumDir = Join-Path $ModelsDir "moonshine-medium-streaming-en"
 $MsVendorDir = Join-Path $Root "vendor\moonshine\windows-x86_64"
+$LlamaVendorDir = Join-Path $Root "vendor\llama\windows-x86_64"
 
 New-Item -ItemType Directory -Force -Path $ModelsDir, $MsTinyDir, $MsSmallDir, $MsVendorDir | Out-Null
 
@@ -104,5 +107,42 @@ foreach ($f in $MsStreamingFiles) {
     }
 }
 
+# 3. Optional local LLM model + llama.cpp Windows x64 CPU runtime
+if ($IncludeLlmUltraLight) {
+    New-Item -ItemType Directory -Force -Path $LlamaVendorDir | Out-Null
+    $LlamaServer = Join-Path $LlamaVendorDir "llama-server.exe"
+    if (-not (Test-Path $LlamaServer)) {
+        $LlamaZip = Join-Path $env:TEMP "llama-b12855-bin-win-cpu-x64.zip"
+        Get-FileChecked `
+            -Url "https://github.com/ggml-org/llama.cpp/releases/download/b12855/llama-b12855-bin-win-cpu-x64.zip" `
+            -Dest $LlamaZip `
+            -ExpectedSha256 "1779f4a2536035a2e0e83d8c405705dc335e656962da28ad0e2696563c4d9959"
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($LlamaZip)
+        try {
+            foreach ($entry in $zip.Entries) {
+                $leaf = Split-Path -Leaf $entry.FullName
+                if ($leaf -eq "llama-server.exe" -or $leaf -like "*.dll") {
+                    $outPath = Join-Path $LlamaVendorDir $leaf
+                    [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $outPath, $true)
+                    Write-Host "[OK] Extracted: $outPath"
+                }
+            }
+        } finally {
+            $zip.Dispose()
+            Remove-Item -Force $LlamaZip -ErrorAction SilentlyContinue
+        }
+    } else {
+        Write-Host "[OK] llama.cpp runtime already present in $LlamaVendorDir"
+    }
+
+    $Dir = Join-Path $ModelsDir "lfm2.5-350m-qad-q4_0"
+    New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+    Get-FileChecked `
+        -Url "https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF/resolve/main/LFM2.5-350M-QAD-Q4_0.gguf" `
+        -Dest (Join-Path $Dir "LFM2.5-350M-QAD-Q4_0.gguf") `
+        -ExpectedSha256 "3d10b6ab8fc91a919534b9558e266255aca0bbc7f6d015963599aa9e74e05b1d"
+}
+
 Write-Host ""
-Write-Host "Moonshine v$MoonshineVersion runtime & models ready in models/ and vendor/moonshine/windows-x86_64/."
+Write-Host "Models & runtimes ready in models/ and vendor/."

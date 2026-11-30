@@ -120,6 +120,55 @@ impl Storage {
         ] {
             let _ = self.conn.execute(col_sql, []);
         }
+
+        self.migrate_legacy_history_if_needed()?;
+        Ok(())
+    }
+
+    fn migrate_legacy_history_if_needed(&self) -> Result<(), StorageError> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(history)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+
+        if cols.iter().any(|c| c == "latency_ms") && cols.iter().any(|c| c == "starred") {
+            return Ok(());
+        }
+
+        let latency_expr = if cols.iter().any(|c| c == "ttft_ms") {
+            "COALESCE(ttft_ms, 0)"
+        } else {
+            "0"
+        };
+        let starred_expr = if cols.iter().any(|c| c == "starred") {
+            "COALESCE(starred, 0)"
+        } else {
+            "0"
+        };
+
+        self.conn.execute_batch(&format!(
+            r#"
+            CREATE TABLE history_migrated (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+                app_exe TEXT NOT NULL,
+                app_title TEXT NOT NULL,
+                language TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                raw_text TEXT NOT NULL,
+                cleaned_text TEXT NOT NULL,
+                latency_ms INTEGER NOT NULL,
+                total_ms INTEGER NOT NULL,
+                starred INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO history_migrated (id, created_at, app_exe, app_title, language, duration_ms, raw_text, cleaned_text, latency_ms, total_ms, starred)
+            SELECT id, created_at, app_exe, app_title, language, duration_ms, raw_text, cleaned_text, {latency_expr}, total_ms, {starred_expr} FROM history;
+            DROP TABLE history;
+            ALTER TABLE history_migrated RENAME TO history;
+            "#
+        ))?;
         Ok(())
     }
 
@@ -572,5 +621,34 @@ mod tests {
         let n_id = db.add_note("Quick idea", "Remember to review PR").unwrap();
         db.update_note(n_id, "Updated idea", "Reviewed PR").unwrap();
         assert_eq!(db.list_notes().unwrap()[0].title, "Updated idea");
+    }
+
+    #[test]
+    fn migrates_legacy_history_schema_with_ttft_ms() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+                app_exe TEXT NOT NULL,
+                app_title TEXT NOT NULL,
+                language TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                raw_text TEXT NOT NULL,
+                cleaned_text TEXT NOT NULL,
+                ttft_ms INTEGER NOT NULL,
+                total_ms INTEGER NOT NULL,
+                used_llm INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        let storage = Storage { conn };
+        storage.migrate().unwrap();
+        let id = storage
+            .add_history("Code.exe", "main.rs", "en", 1200, "raw", "Cleaned.", 40, 90)
+            .unwrap();
+        let rows = storage.list_history("", false, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id);
     }
 }

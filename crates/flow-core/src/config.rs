@@ -1,8 +1,12 @@
 use std::path::{Path, PathBuf};
 
 use moonshine_ffi::MoonshineArch;
-use os_bridge::{HotkeyBinding, PasteShortcut};
+use os_bridge::{HotkeyBinding, HotkeyTriggerMode, PasteShortcut};
 use serde::{Deserialize, Serialize};
+
+use crate::model_catalog::{
+    LlmModelId, is_llm_ready, resolve_speech_model_dir, writable_storage_root,
+};
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum RamPolicy {
@@ -17,6 +21,36 @@ pub enum DictationMode {
     #[default]
     Smart,
     Raw,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum RefinerMode {
+    #[default]
+    RuleBased,
+    SmartAuto,
+    AlwaysAi,
+}
+
+impl RefinerMode {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::RuleBased => "Rule-Based Only (0 MB)",
+            Self::SmartAuto => "Smart Auto (Recommended)",
+            Self::AlwaysAi => "Always AI",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::RuleBased => "Instant <1 ms cleanup, dictionary & spoken formatting with zero AI RAM.",
+            Self::SmartAuto => "Instant Rust cleanup for short speech; auto-swaps to Local AI for complex speech & Command Mode.",
+            Self::AlwaysAi => "Runs Local AI on every dictation (best grammar & tone; adds ~300-700 ms pause).",
+        }
+    }
+
+    pub fn uses_ai(self) -> bool {
+        !matches!(self, Self::RuleBased)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -130,7 +164,11 @@ pub struct InstalledModelInfo {
 #[serde(default)]
 pub struct AppSettings {
     pub hotkey: HotkeyBinding,
+    pub command_hotkey: HotkeyBinding,
     pub mode: DictationMode,
+    pub refiner_mode: RefinerMode,
+    pub llm_model: Option<LlmModelId>,
+    pub enforce_300mb_cap: bool,
     pub ram_policy: RamPolicy,
     pub idle_unload_secs: u64,
     pub selected_mic: Option<String>,
@@ -158,9 +196,22 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             hotkey: HotkeyBinding::default(),
+            command_hotkey: HotkeyBinding {
+                key_vk: 0x20, // Space
+                ctrl: false,
+                shift: false,
+                alt: true,
+                right_alt_only: true,
+                win: false,
+                ptt_hold_threshold_ms: 250,
+                trigger_mode: HotkeyTriggerMode::Hybrid,
+            },
             mode: DictationMode::Smart,
+            refiner_mode: RefinerMode::RuleBased,
+            llm_model: None,
+            enforce_300mb_cap: true,
             ram_policy: RamPolicy::Hybrid,
-            idle_unload_secs: 300,
+            idle_unload_secs: 15,
             selected_mic: None,
             duck_audio: true,
             duck_level: 0.2,
@@ -192,26 +243,25 @@ impl AppSettings {
                 return resolved;
             }
         }
-        let primary =
-            resolve_relative_to_exe_or_cwd(Path::new(self.moonshine_arch.default_dir_name()));
-        if is_valid_model_dir(&primary) {
-            return primary;
+        if let Some(found) = resolve_speech_model_dir(self.moonshine_arch) {
+            return found;
         }
-        for arch in MoonshineArch::all() {
-            let candidate = resolve_relative_to_exe_or_cwd(Path::new(arch.default_dir_name()));
-            if is_valid_model_dir(&candidate) {
-                return candidate;
+        for &arch in MoonshineArch::all() {
+            if let Some(found) = resolve_speech_model_dir(arch) {
+                return found;
             }
         }
-        primary
+        writable_storage_root().join(self.moonshine_arch.default_dir_name())
     }
 
     pub fn scan_installed_models(&self) -> Vec<InstalledModelInfo> {
+        let fallback_root = writable_storage_root();
         MoonshineArch::all()
             .iter()
             .map(|&arch| {
-                let path = resolve_relative_to_exe_or_cwd(Path::new(arch.default_dir_name()));
-                let available = is_valid_model_dir(&path);
+                let found = resolve_speech_model_dir(arch);
+                let available = found.is_some();
+                let path = found.unwrap_or_else(|| fallback_root.join(arch.default_dir_name()));
                 let size_mb = if available { dir_size_mb(&path) } else { 0.0 };
                 InstalledModelInfo {
                     arch,
@@ -221,6 +271,45 @@ impl AppSettings {
                 }
             })
             .collect()
+    }
+
+    /// Returns the active installed LLM only when both an AI refiner mode and a valid installed LLM are configured.
+    pub fn active_ready_llm(&self) -> Option<LlmModelId> {
+        if !self.refiner_mode.uses_ai() {
+            return None;
+        }
+        self.llm_model.filter(|&id| is_llm_ready(id))
+    }
+
+    /// Ensures selected Speech and Local AI models always point to installed assets (installed-only invariant).
+    pub fn validate_installed_models(&mut self) -> bool {
+        let mut changed = false;
+
+        if self.moonshine_model_dir.is_none() && resolve_speech_model_dir(self.moonshine_arch).is_none()
+            && let Some(&first_installed) = MoonshineArch::all()
+                .iter()
+                .find(|&&arch| resolve_speech_model_dir(arch).is_some())
+        {
+            self.moonshine_arch = first_installed;
+            changed = true;
+        }
+
+        if let Some(id) = self.llm_model
+            && !is_llm_ready(id)
+        {
+            self.llm_model = LlmModelId::all()
+                .iter()
+                .copied()
+                .find(|&other| is_llm_ready(other));
+            changed = true;
+        }
+
+        if self.llm_model.is_none() && self.refiner_mode.uses_ai() {
+            self.refiner_mode = RefinerMode::RuleBased;
+            changed = true;
+        }
+
+        changed
     }
 }
 
@@ -340,5 +429,19 @@ mod tests {
         assert_eq!(parsed.theme, UiTheme::System);
         assert!(parsed.smart_boundary_spacing);
         assert_eq!(parsed.clipboard_restore_delay_ms, 420);
+    }
+
+    #[test]
+    fn validate_installed_models_prevents_uninstalled_llm_selection() {
+        let mut settings = AppSettings {
+            refiner_mode: RefinerMode::SmartAuto,
+            llm_model: Some(LlmModelId::Lfm25_350M),
+            ..Default::default()
+        };
+        if !is_llm_ready(LlmModelId::Lfm25_350M) {
+            assert!(settings.validate_installed_models());
+            assert_eq!(settings.llm_model, None);
+            assert_eq!(settings.refiner_mode, RefinerMode::RuleBased);
+        }
     }
 }
