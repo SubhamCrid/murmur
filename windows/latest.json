@@ -1,0 +1,29 @@
+{
+  "version": "0.1.0",
+  "tag": "windows-v0.1.0",
+  "publishedAt": "2026-11-30T15:33:07Z",
+  "minSupportedVersion": "0.1.0",
+  "isCritical": false,
+  "changelog": "### Murmur v0.1.0\n- Initial Windows release with 100% local Moonshine streaming speech-to-text\n- Optional local LFM2.5 AI refiner & Command Mode under 300 MB RAM budget\n- Native per-user Windows installer (Murmur-Setup-v0.1.0.exe) & portable ZIP\n- Ed25519-signed Chrome-style silent background auto-updater",
+  "assets": {
+    "exe": {
+      "fileName": "Murmur-v0.1.0-win64.exe",
+      "downloadUrl": "https://github.com/SubhamCrid/murmur/releases/download/windows-v0.1.0/Murmur-v0.1.0-win64.exe",
+      "sizeBytes": 9502720,
+      "sha256": "ff1dd027a58ae372fea04c7771e2329cd53865477b94ba97e4cd2c872ed30137"
+    },
+    "zip": {
+      "fileName": "Murmur-v0.1.0-win64.zip",
+      "downloadUrl": "https://github.com/SubhamCrid/murmur/releases/download/windows-v0.1.0/Murmur-v0.1.0-win64.zip",
+      "sizeBytes": 4640374,
+      "sha256": "eab4960c055c0a43c8571ad159f646c8b8134d08fd4ffbd50f24924bba288591"
+    },
+    "setup": {
+      "fileName": "Murmur-Setup-v0.1.0.exe",
+      "downloadUrl": "https://github.com/SubhamCrid/murmur/releases/download/windows-v0.1.0/Murmur-Setup-v0.1.0.exe",
+      "sizeBytes": 13680640,
+      "sha256": "d35ab62b71d53a225e2bbf34de450956c26ee66758f32fc2b3876d31f8608493"
+    }
+  },
+  "signature": "44ae9729bbbfa9e44905bb0a075980903b2377a669141cac3d1cbc23ebed653366b886eacc0ff68953fb368c99b939d2854587308a5498fa7495ad7329e09b02"
+}
