@@ -23,4 +23,5 @@ cargo test --workspace
 - **Never commit release manifests to `main`**: Update manifests (`windows/latest.json`, `version.json`, `README.md`) belong strictly on the orphan `releases` branch managed via `cargo release`.
 - **Platform-scoped tags**: Windows releases use `windows-vX.Y.Z` (never bare `vX.Y.Z` or `/releases/latest`).
 - **Chrome-style silent updates**: Never force-restart a running user session or show modal update prompts; never download/swap during active dictation or running workers; keep updater journal transitions restricted to the daemon startup path.
+- **Git & PR branch hygiene**: After any PR is merged, immediately switch to `main`, `git fetch --prune origin`, fast-forward `main` to `origin/main`, and delete the merged local and remote feature branches so only `main` (plus the orphan `releases` branch once published) remains and the working tree is clean and in sync before starting new work.
 - **For building, bumping, or publishing releases**: Load and follow `.agents/skills/murmur-release/SKILL.md`.
