@@ -18,6 +18,8 @@ pub enum TrayAction {
     SetRamPolicy(RamPolicy),
     SetBarVisibility(BarVisibility),
     TogglePause,
+    CheckForUpdates,
+    InstallUpdate,
     Quit,
 }
 
@@ -32,6 +34,8 @@ pub struct TrayController {
     ram_ultra: CheckMenuItem,
     ram_warm: CheckMenuItem,
     pause_item: CheckMenuItem,
+    update_item: MenuItem,
+    update_ready: bool,
     quit_id: MenuId,
 }
 
@@ -85,6 +89,7 @@ impl TrayController {
         let ram_sub = Submenu::with_items("Memory Policy", true, &[&ram_hybrid, &ram_ultra, &ram_warm])?;
 
         let pause_item = CheckMenuItem::new("Pause Hotkey", true, paused, None);
+        let update_item = MenuItem::new("Check for Updates...", true, None);
         let quit_item = MenuItem::new("Quit Murmur", true, None);
         let quit_id = quit_item.id().clone();
 
@@ -95,12 +100,17 @@ impl TrayController {
         menu.append(&ram_sub)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&pause_item)?;
+        menu.append(&update_item)?;
         menu.append(&quit_item)?;
 
         let icon = build_tray_icon(TrayVisualState::Idle);
+        let tooltip = format!(
+            "Murmur v{} — Local Voice Dictation",
+            flow_core::current_version()
+        );
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("Murmur — Local Voice Dictation")
+            .with_tooltip(&tooltip)
             .with_icon(icon)
             .build()?;
 
@@ -115,8 +125,28 @@ impl TrayController {
             ram_ultra,
             ram_warm,
             pause_item,
+            update_item,
+            update_ready: false,
             quit_id,
         })
+    }
+
+    pub fn set_update_ready(&mut self, version: Option<&str>, is_critical: bool) {
+        match version {
+            Some(v) => {
+                self.update_ready = true;
+                let label = if is_critical {
+                    format!("Restart to Update (v{v} · Important)")
+                } else {
+                    format!("Restart to Update (v{v})")
+                };
+                self.update_item.set_text(label);
+            }
+            None => {
+                self.update_ready = false;
+                self.update_item.set_text("Check for Updates...");
+            }
+        }
     }
 
     pub fn set_visual_state(&self, state: TrayVisualState) {
@@ -165,6 +195,12 @@ impl TrayController {
                 actions.push(TrayAction::SetRamPolicy(RamPolicy::AlwaysWarm));
             } else if ev.id == *self.pause_item.id() {
                 actions.push(TrayAction::TogglePause);
+            } else if ev.id == *self.update_item.id() {
+                actions.push(if self.update_ready {
+                    TrayAction::InstallUpdate
+                } else {
+                    TrayAction::CheckForUpdates
+                });
             }
         }
         actions

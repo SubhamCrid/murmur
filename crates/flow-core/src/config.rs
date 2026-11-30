@@ -190,6 +190,10 @@ pub struct AppSettings {
     pub moonshine_arch: MoonshineArch,
     pub moonshine_model_dir: Option<PathBuf>,
     pub moonshine_lib_dir: Option<PathBuf>,
+    pub auto_check_updates: bool,
+    pub auto_download_updates: bool,
+    pub last_update_check_unix: Option<u64>,
+    pub skipped_update_version: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -231,6 +235,10 @@ impl Default for AppSettings {
             moonshine_arch: MoonshineArch::SmallStreaming,
             moonshine_model_dir: None,
             moonshine_lib_dir: None,
+            auto_check_updates: true,
+            auto_download_updates: true,
+            last_update_check_unix: None,
+            skipped_update_version: None,
         }
     }
 }
@@ -429,6 +437,8 @@ mod tests {
         assert_eq!(parsed.theme, UiTheme::System);
         assert!(parsed.smart_boundary_spacing);
         assert_eq!(parsed.clipboard_restore_delay_ms, 420);
+        assert!(parsed.auto_check_updates);
+        assert!(parsed.auto_download_updates);
     }
 
     #[test]
