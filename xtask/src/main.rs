@@ -79,7 +79,7 @@ fn load_dotenv(root: &Path) -> BTreeMap<String, String> {
     let Ok(content) = fs::read_to_string(env_path) else {
         return map;
     };
-    for line in content.lines() {
+    for line in content.trim_start_matches('\u{FEFF}').lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -770,7 +770,7 @@ fn load_signing_key(
     let key_hex = env_or_dotenv(dotenv, "MURMUR_SIGNING_KEY").or_else(|| {
         fs::read_to_string(root.join(".keys").join("murmur-release.key"))
             .ok()
-            .map(|s| s.trim().to_string())
+            .map(|s| s.trim_start_matches('\u{FEFF}').trim().to_string())
             .filter(|s| !s.is_empty())
     });
 
