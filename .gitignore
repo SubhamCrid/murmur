@@ -1,0 +1,24 @@
+# Build outputs
+/target
+**/*.rs.bk
+
+# Models & vendor binaries (large binaries — do not commit)
+*.ort
+*.onnx
+*.bin
+*.safetensors
+models/*
+!models/README.md
+vendor/**/*.dll
+vendor/**/*.lib
+vendor/**/*.a
+vendor/**/*.exe
+vendor/**/*.whl
+
+# Local runtime databases & logs
+*.db
+*.db-wal
+*.db-shm
+*.log
+.DS_Store
+Thumbs.db
