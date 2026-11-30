@@ -32,6 +32,29 @@ impl Storage {
         PathBuf::from("murmur.db")
     }
 
+    pub fn backup_db_before_upgrade(db_path: &Path, previous_version: &str) -> Result<Option<PathBuf>, StorageError> {
+        if !db_path.is_file() {
+            return Ok(None);
+        }
+        let db_name = db_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("murmur.db");
+        let backup_path = db_path.with_file_name(format!("{db_name}.pre-v{previous_version}.bak"));
+        if backup_path.is_file() {
+            return Ok(Some(backup_path));
+        }
+
+        // Checkpoint any WAL pages into the main database file before snapshotting.
+        if let Ok(conn) = Connection::open(db_path) {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+        let tmp_path = backup_path.with_extension("bak.tmp");
+        std::fs::copy(db_path, &tmp_path)?;
+        std::fs::rename(&tmp_path, &backup_path)?;
+        Ok(Some(backup_path))
+    }
+
     pub fn open(path: &Path) -> Result<Self, StorageError> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -650,5 +673,28 @@ mod tests {
         let rows = storage.list_history("", false, 10).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, id);
+    }
+
+    #[test]
+    fn backup_db_before_upgrade_checkpoints_wal_and_creates_snapshot() {
+        let tmp = std::env::temp_dir().join(format!("murmur_db_bak_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("murmur.db");
+
+        {
+            let db = Storage::open(&db_path).unwrap();
+            db.add_note("Test", "Before upgrade").unwrap();
+        }
+
+        let bak = Storage::backup_db_before_upgrade(&db_path, "0.1.0")
+            .unwrap()
+            .unwrap();
+        assert!(bak.is_file());
+        let restored = Storage::open(&bak).unwrap();
+        assert_eq!(restored.list_notes().unwrap()[0].body, "Before upgrade");
+        drop(restored);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::config::{AppRule, AppSettings, DictionaryEntry, HistoryEntry, NoteEntry, SnippetEntry};
+use crate::updater::UpdateStateSnapshot;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\murmur_daemon";
 
@@ -21,6 +22,8 @@ pub struct DaemonStatus {
     pub bar_snoozed_secs: Option<u64>,
     pub active_model_ready: bool,
     pub active_llm_ready: bool,
+    pub app_version: String,
+    pub update_ready_version: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -57,6 +60,10 @@ pub enum IpcRequest {
     AddAppRule(AppRule),
     UpdateAppRule(AppRule),
     DeleteAppRule(i64),
+    GetUpdateState,
+    CheckForUpdates,
+    DownloadUpdate,
+    InstallUpdate { relaunch_ui: bool },
     Ping,
     Shutdown,
 }
@@ -70,6 +77,7 @@ pub enum IpcResponse {
     Dictionary(Vec<DictionaryEntry>),
     Snippets(Vec<SnippetEntry>),
     AppRules(Vec<AppRule>),
+    UpdateState(UpdateStateSnapshot),
     Ok,
     Err(String),
 }

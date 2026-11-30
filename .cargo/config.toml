@@ -1,0 +1,8 @@
+[alias]
+xtask = "run --manifest-path xtask/Cargo.toml --"
+keygen = "run --manifest-path xtask/Cargo.toml -- keygen"
+bump = "run --manifest-path xtask/Cargo.toml -- version"
+build-release = "run --manifest-path xtask/Cargo.toml -- build"
+release = "run --manifest-path xtask/Cargo.toml -- release"
+purge-cdn = "run --manifest-path xtask/Cargo.toml -- purge-cdn"
+verify-cdn = "run --manifest-path xtask/Cargo.toml -- verify-cdn"

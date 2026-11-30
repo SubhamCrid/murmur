@@ -1,6 +1,14 @@
-# Build outputs
+# Build & release outputs
 /target
+/dist
 **/*.rs.bk
+*.bak
+*.old
+*.new
+
+# Secrets & release signing keys
+.env
+.keys/
 
 # Models & vendor binaries (large binaries — do not commit)
 *.ort

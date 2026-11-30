@@ -1,4 +1,6 @@
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -8,10 +10,15 @@ use audio_capture::ducking::{MediaDucker, create_platform_ducker};
 use audio_capture::vad::VadSegmenter;
 use flow_core::pipe_win::{process_rss_mb, send_ipc_request, serve_ipc_forever};
 use flow_core::{
-    AppSettings, BarVisibility, DaemonStatus, IpcRequest, IpcResponse, LlmWorkerManager,
-    RefinerMode, Storage, WorkerManager, WorkerRequest, WorkerResponse, apply_boundary_spacing,
-    finalize_ai_output, is_valid_model_dir, match_app_rule, needs_ai_refinement,
-    prepare_for_ai_refinement, refine_transcript, try_deterministic_command,
+    AppSettings, BarVisibility, DaemonStatus, IpcRequest, IpcResponse, JournalAction,
+    JournalState, LlmWorkerManager, RefinerMode, RelaunchMode, ReleaseManifest, SemVer, Storage,
+    UpdateJournal, UpdateStateSnapshot, UpdateStatus, WorkerManager, WorkerRequest,
+    WorkerResponse, apply_boundary_spacing, check_and_advance_update_journal,
+    commit_update_journal, current_version, download_update_binary, fetch_latest_manifest,
+    finalize_ai_output, find_ready_staged_update, is_valid_model_dir, match_app_rule,
+    needs_ai_refinement, pending_upgrade_previous_version, prepare_for_ai_refinement,
+    refine_transcript, spawn_apply_update, spawn_rollback_update, try_deterministic_command,
+    unix_now_secs,
 };
 use moonshine_ffi::MoonshineArch;
 use os_bridge::{
@@ -33,6 +40,39 @@ enum WorkerControl {
     UnloadAll,
 }
 
+struct UpdateRuntime {
+    snapshot: UpdateStateSnapshot,
+    latest_manifest: Option<ReleaseManifest>,
+    in_flight: bool,
+    cancel: Option<Arc<AtomicBool>>,
+    next_check_at: Instant,
+    backoff_secs: u64,
+    tray_dirty: bool,
+    pending_apply_relaunch: Option<RelaunchMode>,
+}
+
+impl Default for UpdateRuntime {
+    fn default() -> Self {
+        let mut snapshot = UpdateStateSnapshot::default();
+        let journal = UpdateJournal::load();
+        if journal.state == JournalState::RolledBack {
+            snapshot.status = UpdateStatus::RolledBack;
+            snapshot.rolled_back_from = journal.last_rolled_back_version.clone();
+            snapshot.error = journal.last_error.clone();
+        }
+        Self {
+            snapshot,
+            latest_manifest: None,
+            in_flight: false,
+            cancel: None,
+            next_check_at: Instant::now() + Duration::from_secs(30),
+            backoff_secs: 300,
+            tray_dirty: false,
+            pending_apply_relaunch: None,
+        }
+    }
+}
+
 struct SharedDaemonState {
     storage: Storage,
     settings: AppSettings,
@@ -47,6 +87,7 @@ struct SharedDaemonState {
     settings_dirty: bool,
     bar_snoozed_until: Option<Instant>,
     quit_requested: bool,
+    update_runtime: Arc<Mutex<UpdateRuntime>>,
 }
 
 pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
@@ -55,7 +96,39 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    if crate::maybe_apply_staged_update_on_launch(false) {
+        return Ok(());
+    }
+
+    match check_and_advance_update_journal() {
+        JournalAction::RollbackRequired {
+            failed_version,
+            previous_version,
+            target_exe,
+            backup_exe,
+        } => {
+            tracing::error!(
+                failed = %failed_version,
+                previous = %previous_version,
+                "new version failed startup twice; rolling back"
+            );
+            let _ = spawn_rollback_update(
+                &backup_exe,
+                &target_exe,
+                &failed_version,
+                &previous_version,
+            );
+            return Ok(());
+        }
+        JournalAction::Continue => {}
+    }
+
     let db_path = Storage::default_db_path();
+    if let Some(prev_ver) = pending_upgrade_previous_version()
+        && let Err(e) = Storage::backup_db_before_upgrade(&db_path, &prev_ver)
+    {
+        tracing::warn!(?e, "pre-upgrade SQLite backup warning");
+    }
     let storage = Storage::open(&db_path)?;
     let mut settings = storage.load_settings()?;
     if settings.validate_installed_models() {
@@ -63,6 +136,7 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     }
     sync_windows_startup(settings.launch_at_startup);
 
+    let update_runtime = Arc::new(Mutex::new(UpdateRuntime::default()));
     let shared = Arc::new(Mutex::new(SharedDaemonState {
         storage,
         settings: settings.clone(),
@@ -77,6 +151,7 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         settings_dirty: false,
         bar_snoozed_until: None,
         quit_requested: false,
+        update_runtime: Arc::clone(&update_runtime),
     }));
 
     let ipc_shared = Arc::clone(&shared);
@@ -92,7 +167,7 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         Some(settings.command_hotkey.clone()),
         hk_tx,
     )?;
-    let tray = match TrayController::new(
+    let mut tray = match TrayController::new(
         settings.mode,
         settings.ram_policy,
         settings.bar_visibility,
@@ -106,6 +181,9 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut pill = FloatingPill::new(settings.exclude_bar_from_capture)
         .map_err(|e| format!("pill init failed: {e}"))?;
+
+    // All core subsystems (SQLite, Named Pipe, hotkeys, tray/pill) are healthy -> commit update journal.
+    commit_update_journal(Some(&db_path));
     let ctx_provider = WindowsContextProvider;
     let injector = WindowsTextInjector;
     let mut ducker: Box<dyn MediaDucker> = create_platform_ducker();
@@ -154,12 +232,22 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
             )
         };
 
+        if pill.poll_os_shutdown() {
+            shutdown_daemon(&mut ducker, &mut worker_mgr, &mut llm_mgr, None);
+            return Ok(());
+        }
+
+        let install_relaunch = update_runtime.lock().unwrap().pending_apply_relaunch.take();
+        if let Some(relaunch) = install_relaunch {
+            let staged = find_ready_staged_update_or_snapshot(&update_runtime);
+            shutdown_daemon(&mut ducker, &mut worker_mgr, &mut llm_mgr, staged.map(|(s, v, sha)| (s, v, sha, relaunch)));
+            return Ok(());
+        }
+
         if quit {
-            ducker.restore();
-            if let Some(mut mgr) = worker_mgr.take() {
-                mgr.terminate();
-            }
-            llm_mgr.terminate();
+            let staged = find_ready_staged_update_or_snapshot(&update_runtime);
+            let apply_args = staged.map(|(s, v, sha)| (s, v, sha, RelaunchMode::None));
+            shutdown_daemon(&mut ducker, &mut worker_mgr, &mut llm_mgr, apply_args);
             return Ok(());
         }
 
@@ -282,14 +370,62 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
                     st.paused = !st.paused;
                     st.paused_dirty = true;
                 }
-                TrayAction::Quit => {
-                    ducker.restore();
-                    if let Some(mut mgr) = worker_mgr.take() {
-                        mgr.terminate();
-                    }
-                    llm_mgr.terminate();
+                TrayAction::CheckForUpdates => {
+                    trigger_background_update_check(&shared, settings_snap.auto_download_updates, true);
+                }
+                TrayAction::InstallUpdate => {
+                    let staged = find_ready_staged_update_or_snapshot(&update_runtime);
+                    shutdown_daemon(
+                        &mut ducker,
+                        &mut worker_mgr,
+                        &mut llm_mgr,
+                        staged.map(|(s, v, sha)| (s, v, sha, RelaunchMode::Daemon)),
+                    );
                     return Ok(());
                 }
+                TrayAction::Quit => {
+                    let staged = find_ready_staged_update_or_snapshot(&update_runtime);
+                    shutdown_daemon(
+                        &mut ducker,
+                        &mut worker_mgr,
+                        &mut llm_mgr,
+                        staged.map(|(s, v, sha)| (s, v, sha, RelaunchMode::None)),
+                    );
+                    return Ok(());
+                }
+            }
+        }
+
+        // Sync tray update menu label when background download finishes.
+        {
+            let mut rt = update_runtime.lock().unwrap();
+            if rt.tray_dirty {
+                rt.tray_dirty = false;
+                if let Some(t) = tray.as_mut() {
+                    let ready_ver = (rt.snapshot.status == UpdateStatus::Downloaded)
+                        .then(|| rt.snapshot.available_version.as_deref())
+                        .flatten();
+                    t.set_update_ready(ready_ver, rt.snapshot.is_critical);
+                }
+            }
+        }
+
+        // Chrome-style idle background update check (~30s after startup, then every 6h with exponential backoff).
+        if active_capture.is_none()
+            && !worker_mgr.as_ref().is_some_and(WorkerManager::is_running)
+            && !llm_mgr.is_running()
+            && settings_snap.auto_check_updates
+        {
+            let due = {
+                let rt = update_runtime.lock().unwrap();
+                !rt.in_flight && Instant::now() >= rt.next_check_at
+            };
+            if due {
+                trigger_background_update_check(
+                    &shared,
+                    settings_snap.auto_download_updates,
+                    false,
+                );
             }
         }
 
@@ -347,11 +483,13 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
                     st.paused_dirty = true;
                 }
                 PillAction::Quit => {
-                    ducker.restore();
-                    if let Some(mut mgr) = worker_mgr.take() {
-                        mgr.terminate();
-                    }
-                    llm_mgr.terminate();
+                    let staged = find_ready_staged_update_or_snapshot(&update_runtime);
+                    shutdown_daemon(
+                        &mut ducker,
+                        &mut worker_mgr,
+                        &mut llm_mgr,
+                        staged.map(|(s, v, sha)| (s, v, sha, RelaunchMode::None)),
+                    );
                     return Ok(());
                 }
                 PillAction::ToggleDictation => {}
@@ -1006,6 +1144,12 @@ fn handle_ipc(shared: &Arc<Mutex<SharedDaemonState>>, req: IpcRequest) -> IpcRes
                 .map(|d| d.as_secs());
             let active_model_ready = is_valid_model_dir(&st.settings.resolve_moonshine_model_dir());
             let active_llm_ready = st.settings.active_ready_llm().is_some();
+            let update_ready_version = {
+                let rt = st.update_runtime.lock().unwrap();
+                (rt.snapshot.status == UpdateStatus::Downloaded)
+                    .then(|| rt.snapshot.available_version.clone())
+                    .flatten()
+            };
             IpcResponse::Status(DaemonStatus {
                 state_label: st.state_label.clone(),
                 paused: st.paused,
@@ -1022,6 +1166,8 @@ fn handle_ipc(shared: &Arc<Mutex<SharedDaemonState>>, req: IpcRequest) -> IpcRes
                 bar_snoozed_secs: snoozed_secs,
                 active_model_ready,
                 active_llm_ready,
+                app_version: current_version().to_string(),
+                update_ready_version,
             })
         }
         IpcRequest::GetSettings => IpcResponse::Settings(st.settings.clone()),
@@ -1165,6 +1311,252 @@ fn handle_ipc(shared: &Arc<Mutex<SharedDaemonState>>, req: IpcRequest) -> IpcRes
             Ok(()) => IpcResponse::Ok,
             Err(e) => IpcResponse::Err(e.to_string()),
         },
+        IpcRequest::GetUpdateState => {
+            let snap = st.update_runtime.lock().unwrap().snapshot.clone();
+            IpcResponse::UpdateState(snap)
+        }
+        IpcRequest::CheckForUpdates => {
+            let auto_dl = st.settings.auto_download_updates;
+            drop(st);
+            trigger_background_update_check(shared, auto_dl, true);
+            let snap = shared
+                .lock()
+                .unwrap()
+                .update_runtime
+                .lock()
+                .unwrap()
+                .snapshot
+                .clone();
+            IpcResponse::UpdateState(snap)
+        }
+        IpcRequest::DownloadUpdate => {
+            drop(st);
+            trigger_background_update_download(shared);
+            let snap = shared
+                .lock()
+                .unwrap()
+                .update_runtime
+                .lock()
+                .unwrap()
+                .snapshot
+                .clone();
+            IpcResponse::UpdateState(snap)
+        }
+        IpcRequest::InstallUpdate { relaunch_ui } => {
+            let mut rt = st.update_runtime.lock().unwrap();
+            rt.pending_apply_relaunch = Some(if relaunch_ui {
+                RelaunchMode::DaemonAndUi
+            } else {
+                RelaunchMode::Daemon
+            });
+            rt.snapshot.status = UpdateStatus::Installing;
+            IpcResponse::UpdateState(rt.snapshot.clone())
+        }
+    }
+}
+
+fn shutdown_daemon(
+    ducker: &mut Box<dyn MediaDucker>,
+    worker_mgr: &mut Option<WorkerManager>,
+    llm_mgr: &mut LlmWorkerManager,
+    apply_update: Option<(PathBuf, String, Option<String>, RelaunchMode)>,
+) {
+    ducker.restore();
+    if let Some(mut mgr) = worker_mgr.take() {
+        mgr.terminate();
+    }
+    llm_mgr.terminate();
+    if let Some((staged_exe, new_ver, expected_sha, relaunch)) = apply_update
+        && let Ok(target_exe) = std::env::current_exe()
+    {
+        let _ = spawn_apply_update(
+            &staged_exe,
+            &target_exe,
+            &new_ver,
+            expected_sha.as_deref(),
+            relaunch,
+        );
+    }
+}
+
+fn find_ready_staged_update_or_snapshot(
+    update_runtime: &Arc<Mutex<UpdateRuntime>>,
+) -> Option<(PathBuf, String, Option<String>)> {
+    let rt = update_runtime.lock().unwrap();
+    if rt.snapshot.status == UpdateStatus::Downloaded
+        && let (Some(staged), Some(ver)) = (&rt.snapshot.staged_path, &rt.snapshot.available_version)
+        && staged.is_file()
+    {
+        let sha = rt
+            .latest_manifest
+            .as_ref()
+            .map(|m| m.assets.exe.sha256.clone());
+        return Some((staged.clone(), ver.clone(), sha));
+    }
+    drop(rt);
+    find_ready_staged_update(current_version()).map(|(v, p)| (p, v, None))
+}
+
+fn trigger_background_update_check(
+    shared: &Arc<Mutex<SharedDaemonState>>,
+    auto_download: bool,
+    manual: bool,
+) {
+    let runtime = {
+        let st = shared.lock().unwrap();
+        Arc::clone(&st.update_runtime)
+    };
+    {
+        let mut rt = runtime.lock().unwrap();
+        if rt.in_flight {
+            return;
+        }
+        rt.in_flight = true;
+        rt.snapshot.status = UpdateStatus::Checking;
+        rt.snapshot.error = None;
+    }
+
+    let shared_bg = Arc::clone(shared);
+    let _ = std::thread::Builder::new()
+        .name("murmur-update-check".into())
+        .spawn(move || {
+            let checked_at = unix_now_secs();
+            let result = fetch_latest_manifest();
+            match result {
+                Ok(manifest) => {
+                    let current = SemVer::parse(current_version()).ok();
+                    let remote = SemVer::parse(&manifest.version).ok();
+                    let journal = UpdateJournal::load();
+                    let skipped = {
+                        let mut st = shared_bg.lock().unwrap();
+                        st.settings.last_update_check_unix = Some(checked_at);
+                        let _ = st.storage.save_settings(&st.settings);
+                        st.settings.skipped_update_version.clone()
+                    };
+
+                    let is_newer = matches!((current, remote), (Some(c), Some(r)) if r > c)
+                        && !journal.is_blacklisted(&manifest.version)
+                        && (manual || skipped.as_deref() != Some(manifest.version.as_str()));
+
+                    if !is_newer {
+                        let mut rt = runtime.lock().unwrap();
+                        rt.in_flight = false;
+                        rt.backoff_secs = 300;
+                        rt.next_check_at = Instant::now() + Duration::from_secs(6 * 3600);
+                        rt.snapshot.status = UpdateStatus::UpToDate;
+                        rt.snapshot.last_checked_unix = Some(checked_at);
+                        rt.snapshot.available_version = None;
+                        rt.snapshot.error = None;
+                        return;
+                    }
+
+                    let should_download = auto_download;
+                    {
+                        let mut rt = runtime.lock().unwrap();
+                        rt.latest_manifest = Some(manifest.clone());
+                        rt.backoff_secs = 300;
+                        rt.next_check_at = Instant::now() + Duration::from_secs(6 * 3600);
+                        rt.snapshot.last_checked_unix = Some(checked_at);
+                        rt.snapshot.available_version = Some(manifest.version.clone());
+                        rt.snapshot.changelog = Some(manifest.changelog.clone());
+                        rt.snapshot.is_critical = manifest.is_critical;
+                        rt.snapshot.total_bytes = manifest.assets.exe.size_bytes;
+                        rt.snapshot.release_url = Some(format!(
+                            "https://github.com/SubhamCrid/murmur/releases/tag/{}",
+                            manifest.tag
+                        ));
+                        rt.snapshot.status = if should_download {
+                            UpdateStatus::Downloading
+                        } else {
+                            UpdateStatus::Available
+                        };
+                        if !should_download {
+                            rt.in_flight = false;
+                            return;
+                        }
+                    }
+
+                    run_download_into_runtime(&runtime, &manifest);
+                }
+                Err(err) => {
+                    let mut rt = runtime.lock().unwrap();
+                    rt.in_flight = false;
+                    let delay = rt.backoff_secs;
+                    rt.backoff_secs = (rt.backoff_secs * 2).min(6 * 3600);
+                    rt.next_check_at = Instant::now() + Duration::from_secs(delay);
+                    rt.snapshot.last_checked_unix = Some(checked_at);
+                    if manual {
+                        rt.snapshot.status = UpdateStatus::Error;
+                        rt.snapshot.error = Some(err);
+                    } else {
+                        // Keep background check silent on offline errors.
+                        tracing::debug!(error = %err, "background update check failed");
+                        rt.snapshot.status = UpdateStatus::Idle;
+                    }
+                }
+            }
+        });
+}
+
+fn trigger_background_update_download(shared: &Arc<Mutex<SharedDaemonState>>) {
+    let runtime = {
+        let st = shared.lock().unwrap();
+        Arc::clone(&st.update_runtime)
+    };
+    let manifest = {
+        let mut rt = runtime.lock().unwrap();
+        if rt.in_flight {
+            return;
+        }
+        let Some(m) = rt.latest_manifest.clone() else {
+            return;
+        };
+        rt.in_flight = true;
+        rt.snapshot.status = UpdateStatus::Downloading;
+        rt.snapshot.error = None;
+        m
+    };
+    let _ = std::thread::Builder::new()
+        .name("murmur-update-dl".into())
+        .spawn(move || {
+            run_download_into_runtime(&runtime, &manifest);
+        });
+}
+
+fn run_download_into_runtime(runtime: &Arc<Mutex<UpdateRuntime>>, manifest: &ReleaseManifest) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut rt = runtime.lock().unwrap();
+        rt.cancel = Some(Arc::clone(&cancel));
+    }
+
+    let rt_prog = Arc::clone(runtime);
+    let outcome = download_update_binary(manifest, &cancel, move |p| {
+        let mut rt = rt_prog.lock().unwrap();
+        rt.snapshot.status = UpdateStatus::Downloading;
+        rt.snapshot.downloaded_bytes = p.downloaded_bytes;
+        rt.snapshot.total_bytes = p.total_bytes;
+        rt.snapshot.percent = p.percent;
+        rt.snapshot.speed_mbps = p.speed_mbps;
+    });
+
+    let mut rt = runtime.lock().unwrap();
+    rt.in_flight = false;
+    rt.cancel = None;
+    match outcome {
+        Ok(path) => {
+            rt.snapshot.status = UpdateStatus::Downloaded;
+            rt.snapshot.staged_path = Some(path);
+            rt.snapshot.percent = 100;
+            rt.snapshot.downloaded_bytes = manifest.assets.exe.size_bytes;
+            rt.snapshot.total_bytes = manifest.assets.exe.size_bytes;
+            rt.snapshot.error = None;
+            rt.tray_dirty = true;
+        }
+        Err(err) => {
+            rt.snapshot.status = UpdateStatus::Error;
+            rt.snapshot.error = Some(err);
+        }
     }
 }
 

@@ -14,10 +14,12 @@ use flow_core::pipe_win::send_ipc_request;
 use flow_core::{
     AppRule, AppSettings, BarDockEdge, BarVisibility, CatalogTarget, DaemonStatus, DictationMode,
     DictionaryEntry, DownloadProgress, HistoryEntry, HistoryStats, InstallOutcome, IpcRequest,
-    IpcResponse, NoteEntry, RamPolicy, RefinerMode, SnippetEntry, Storage, TonePreset,
-    UiTheme, install_catalog_target, is_valid_model_dir, scan_llm_models, speech_display_name,
-    speech_est_active_ram_mb, speech_est_disk_mb, speech_fits_300mb_budget, speech_tagline,
-    total_local_assets_disk_mb, uninstall_catalog_target, writable_storage_root,
+    IpcResponse, NoteEntry, RamPolicy, RefinerMode, RelaunchMode, SemVer, SnippetEntry, Storage,
+    TonePreset, UiTheme, UpdateStateSnapshot, UpdateStatus, current_version, detect_install_mode,
+    download_update_binary, fetch_latest_manifest, install_catalog_target, is_valid_model_dir,
+    scan_llm_models, spawn_apply_update, speech_display_name, speech_est_active_ram_mb,
+    speech_est_disk_mb, speech_fits_300mb_budget, speech_tagline, total_local_assets_disk_mb,
+    uninstall_catalog_target, writable_storage_root,
 };
 use moonshine_ffi::{MoonshineArch, MoonshineRuntime};
 use os_bridge::{HotkeyBinding, HotkeyRecorder, HotkeyTriggerMode, PasteShortcut, RecordOutcome};
@@ -131,6 +133,9 @@ pub struct MurmurHub {
     hotkey_recorder: HotkeyRecorder,
     active_install: Option<ActiveInstallJob>,
     confirm_uninstall: Option<CatalogTarget>,
+    update_state: UpdateStateSnapshot,
+    local_update_rx: Option<mpsc::Receiver<UpdateStateSnapshot>>,
+    last_update_poll: Instant,
     mic_test_session: Option<CaptureSession>,
     mic_test_error: Option<String>,
     mic_test_level: f32,
@@ -196,6 +201,9 @@ impl MurmurHub {
             hotkey_recorder: HotkeyRecorder::default(),
             active_install: None,
             confirm_uninstall: None,
+            update_state: UpdateStateSnapshot::default(),
+            local_update_rx: None,
+            last_update_poll: Instant::now() - Duration::from_secs(10),
             mic_test_session: None,
             mic_test_error: None,
             mic_test_level: 0.0,
@@ -407,6 +415,7 @@ impl MurmurHub {
 impl eframe::App for MurmurHub {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_install(ctx);
+        self.poll_update_state();
 
         if self.last_refresh.elapsed() >= Duration::from_secs(2) {
             let now_dark = resolve_is_dark(self.settings.theme);
@@ -499,6 +508,27 @@ impl eframe::App for MurmurHub {
                 }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("v{}", current_version()))
+                                .size(11.0)
+                                .color(p.text_muted),
+                        );
+                        if let Some(ver) = &self.update_state.available_version {
+                            let label = if self.update_state.is_critical {
+                                format!("Important v{ver}")
+                            } else if self.update_state.status == UpdateStatus::Downloaded {
+                                format!("Restart v{ver}")
+                            } else {
+                                format!("Update v{ver}")
+                            };
+                            if subtle_button(ui, &label, &p, self.update_state.is_critical).clicked() {
+                                self.tab = NavTab::Settings;
+                                self.settings_section = SettingsSection::General;
+                            }
+                        }
+                    });
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
                         let (dot_col, status_text) = if !self.daemon_connected {
@@ -1900,6 +1930,9 @@ impl MurmurHub {
                         },
                     );
                 });
+
+                ui.add_space(12.0);
+                self.render_updates_card(ui, ctx, p);
             }
 
             SettingsSection::BarAppearance => {
@@ -2677,6 +2710,249 @@ impl MurmurHub {
         };
         ui.add_space(4.0);
         ui.add(egui::ProgressBar::new(frac).text(label));
+    }
+
+    fn poll_update_state(&mut self) {
+        if let Some(rx) = &self.local_update_rx {
+            let mut disconnected = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(snap) => self.update_state = snap,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            if disconnected {
+                self.local_update_rx = None;
+            }
+        }
+
+        let poll_interval = if matches!(
+            self.update_state.status,
+            UpdateStatus::Checking | UpdateStatus::Downloading
+        ) {
+            Duration::from_millis(180)
+        } else {
+            Duration::from_secs(2)
+        };
+
+        if self.daemon_connected && self.last_update_poll.elapsed() >= poll_interval {
+            if let Some(IpcResponse::UpdateState(snap)) = self.ipc_call(IpcRequest::GetUpdateState) {
+                self.update_state = snap;
+            }
+            self.last_update_poll = Instant::now();
+        }
+    }
+
+    fn trigger_ui_update_check(&mut self) {
+        if self.daemon_connected {
+            if let Some(IpcResponse::UpdateState(snap)) = self.ipc_call(IpcRequest::CheckForUpdates) {
+                self.update_state = snap;
+            }
+            return;
+        }
+        if self.local_update_rx.is_some() {
+            return;
+        }
+        let auto_dl = self.settings.auto_download_updates;
+        let (tx, rx) = mpsc::channel();
+        self.local_update_rx = Some(rx);
+        self.update_state.status = UpdateStatus::Checking;
+        self.update_state.error = None;
+        let _ = std::thread::Builder::new()
+            .name("murmur-ui-update".into())
+            .spawn(move || {
+                let mut snap = UpdateStateSnapshot {
+                    status: UpdateStatus::Checking,
+                    ..Default::default()
+                };
+                match fetch_latest_manifest() {
+                    Ok(manifest) => {
+                        let cur = SemVer::parse(current_version()).ok();
+                        let rem = SemVer::parse(&manifest.version).ok();
+                        if matches!((cur, rem), (Some(c), Some(r)) if r > c) {
+                            snap.available_version = Some(manifest.version.clone());
+                            snap.changelog = Some(manifest.changelog.clone());
+                            snap.is_critical = manifest.is_critical;
+                            snap.total_bytes = manifest.assets.exe.size_bytes;
+                            if auto_dl {
+                                snap.status = UpdateStatus::Downloading;
+                                let _ = tx.send(snap.clone());
+                                let cancel = AtomicBool::new(false);
+                                match download_update_binary(&manifest, &cancel, |p| {
+                                    let mut prog = snap.clone();
+                                    prog.downloaded_bytes = p.downloaded_bytes;
+                                    prog.total_bytes = p.total_bytes;
+                                    prog.percent = p.percent;
+                                    prog.speed_mbps = p.speed_mbps;
+                                    let _ = tx.send(prog);
+                                }) {
+                                    Ok(staged) => {
+                                        snap.status = UpdateStatus::Downloaded;
+                                        snap.staged_path = Some(staged);
+                                        snap.percent = 100;
+                                    }
+                                    Err(e) => {
+                                        snap.status = UpdateStatus::Error;
+                                        snap.error = Some(e);
+                                    }
+                                }
+                            } else {
+                                snap.status = UpdateStatus::Available;
+                            }
+                        } else {
+                            snap.status = UpdateStatus::UpToDate;
+                        }
+                    }
+                    Err(e) => {
+                        snap.status = UpdateStatus::Error;
+                        snap.error = Some(e);
+                    }
+                }
+                let _ = tx.send(snap);
+            });
+    }
+
+    fn trigger_ui_install_update(&mut self, ctx: &egui::Context) {
+        if self.daemon_connected {
+            let _ = self.ipc_call(IpcRequest::InstallUpdate { relaunch_ui: true });
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if let (Some(staged), Some(ver)) = (
+            self.update_state.staged_path.as_ref(),
+            self.update_state.available_version.as_ref(),
+        ) && let Ok(target_exe) = std::env::current_exe()
+            && spawn_apply_update(staged, &target_exe, ver, None, RelaunchMode::DaemonAndUi).is_ok()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn render_updates_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette) {
+        card(ui, p, |ui| {
+            let sha = option_env!("MURMUR_GIT_SHA").unwrap_or("dev");
+            let date = option_env!("MURMUR_BUILD_DATE").unwrap_or("unknown");
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Updates & About").size(15.0).strong());
+                    ui.label(
+                        RichText::new(format!(
+                            "Murmur v{} ({sha} · {date}) · {}",
+                            current_version(),
+                            detect_install_mode().display_name()
+                        ))
+                        .size(12.5)
+                        .color(p.text_muted),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    match self.update_state.status {
+                        UpdateStatus::Downloaded => {
+                            if primary_button(ui, "Restart to Update", p).clicked() {
+                                self.trigger_ui_install_update(ctx);
+                            }
+                        }
+                        UpdateStatus::Available => {
+                            if primary_button(ui, "Download Update", p).clicked() {
+                                if self.daemon_connected {
+                                    if let Some(IpcResponse::UpdateState(s)) =
+                                        self.ipc_call(IpcRequest::DownloadUpdate)
+                                    {
+                                        self.update_state = s;
+                                    }
+                                } else {
+                                    self.settings.auto_download_updates = true;
+                                    self.trigger_ui_update_check();
+                                }
+                            }
+                        }
+                        UpdateStatus::Checking | UpdateStatus::Downloading | UpdateStatus::Installing => {
+                            ui.add_enabled(false, egui::Button::new("Working..."));
+                        }
+                        _ => {
+                            if secondary_button(ui, "Check for Updates", p).clicked() {
+                                self.trigger_ui_update_check();
+                            }
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+            let status_line = match self.update_state.status {
+                UpdateStatus::Idle => "Updates download silently when idle and apply on next launch.".to_string(),
+                UpdateStatus::Checking => "Checking for updates...".to_string(),
+                UpdateStatus::UpToDate => "Murmur is up to date.".to_string(),
+                UpdateStatus::Available => format!(
+                    "Update v{} is available{}.",
+                    self.update_state.available_version.as_deref().unwrap_or(""),
+                    if self.update_state.is_critical { " (Important)" } else { "" }
+                ),
+                UpdateStatus::Downloading => format!(
+                    "Downloading v{} · {}% ({:.1} MB/s)",
+                    self.update_state.available_version.as_deref().unwrap_or(""),
+                    self.update_state.percent,
+                    self.update_state.speed_mbps
+                ),
+                UpdateStatus::Downloaded => format!(
+                    "v{} is ready and will apply automatically on next launch.",
+                    self.update_state.available_version.as_deref().unwrap_or("")
+                ),
+                UpdateStatus::Installing => "Applying update and restarting...".to_string(),
+                UpdateStatus::RolledBack => format!(
+                    "Automatically rolled back from broken v{} to keep Murmur stable.",
+                    self.update_state.rolled_back_from.as_deref().unwrap_or("unknown")
+                ),
+                UpdateStatus::Error => format!(
+                    "Update check error: {}",
+                    self.update_state.error.as_deref().unwrap_or("unknown error")
+                ),
+            };
+            let status_col = match self.update_state.status {
+                UpdateStatus::Downloaded | UpdateStatus::UpToDate => p.mint,
+                UpdateStatus::Error | UpdateStatus::RolledBack => p.danger,
+                UpdateStatus::Available if self.update_state.is_critical => p.accent,
+                _ => p.text_secondary,
+            };
+            ui.label(RichText::new(status_line).size(12.5).color(status_col));
+
+            if self.update_state.status == UpdateStatus::Downloading {
+                ui.add_space(4.0);
+                let frac = (self.update_state.percent as f32 / 100.0).clamp(0.05, 1.0);
+                ui.add(egui::ProgressBar::new(frac));
+            }
+
+            if let Some(notes) = &self.update_state.changelog
+                && !notes.trim().is_empty()
+                && matches!(
+                    self.update_state.status,
+                    UpdateStatus::Available | UpdateStatus::Downloading | UpdateStatus::Downloaded
+                )
+            {
+                ui.add_space(6.0);
+                ui.label(RichText::new(notes.trim()).size(12.0).color(p.text_muted));
+            }
+
+            divider(ui, p);
+            let mut auto_enabled = self.settings.auto_check_updates && self.settings.auto_download_updates;
+            setting_row(
+                ui,
+                "Automatic updates",
+                "Silently checks and stages updates when idle, applying on next launch",
+                p,
+                |ui| {
+                    if toggle_switch(ui, &mut auto_enabled, p).changed() {
+                        self.settings.auto_check_updates = auto_enabled;
+                        self.settings.auto_download_updates = auto_enabled;
+                        self.save_settings(ctx);
+                    }
+                },
+            );
+        });
     }
 }
 

@@ -30,9 +30,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetForegroundWindow,
     SetWindowDisplayAffinity, SetWindowPos, ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu, ULW_ALPHA, UpdateLayeredWindow,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ENDSESSION, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -99,6 +99,7 @@ struct SharedInteraction {
     paused: bool,
     dictating: bool,
     context_menu_open: bool,
+    os_shutdown_requested: bool,
 }
 
 static INTERACTION: Mutex<Option<SharedInteraction>> = Mutex::new(None);
@@ -209,6 +210,11 @@ impl FloatingPill {
             }
         }
         out
+    }
+
+    pub fn poll_os_shutdown(&self) -> bool {
+        let guard = INTERACTION.lock().unwrap();
+        guard.as_ref().is_some_and(|st| st.os_shutdown_requested)
     }
 
     pub fn hide(&mut self) {
@@ -1187,6 +1193,15 @@ unsafe extern "system" fn pill_wnd_proc(
         WM_RBUTTONUP => {
             unsafe {
                 show_context_menu(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION => {
+            if wparam.0 != 0
+                && let Some(st) = INTERACTION.lock().unwrap().as_mut()
+            {
+                st.os_shutdown_requested = true;
             }
             LRESULT(0)
         }

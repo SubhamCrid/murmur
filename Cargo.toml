@@ -6,6 +6,15 @@ members = [
     "crates/os-bridge",
     "crates/flow-core",
     "crates/flow-app",
+    "crates/flow-setup",
+    "xtask",
+]
+default-members = [
+    "crates/moonshine-ffi",
+    "crates/audio-capture",
+    "crates/os-bridge",
+    "crates/flow-core",
+    "crates/flow-app",
 ]
 
 [workspace.package]
@@ -20,7 +29,9 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
 sha2 = "0.10"
+ed25519-dalek = { version = "2.1", default-features = false, features = ["fast", "std"] }
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
+winresource = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 libloading = "0.8"
@@ -43,6 +54,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
@@ -53,6 +65,7 @@ windows = { version = "0.58", features = [
     "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
