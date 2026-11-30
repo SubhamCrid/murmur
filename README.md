@@ -72,6 +72,13 @@ cargo purge-cdn                           # Purge jsDelivr CDN cache (@releases)
 
 Copy `.env.example` to `.env` and set `GITHUB_TOKEN` (or run `gh auth login`) before running `cargo release`.
 
+## Documentation
+
+See [`docs/`](docs/README.md) for the complete command reference:
+- [App CLI, Installer & Model Setup Commands](docs/cli-commands.md)
+- [Versioning, Build & Release Commands](docs/release-commands.md)
+- [Hotkeys, Floating Bar & Voice Commands](docs/voice-and-controls.md)
+
 ## Development
 
 ```powershell
