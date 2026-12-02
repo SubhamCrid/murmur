@@ -520,8 +520,8 @@ impl HotkeyRecorder {
     pub fn reset(&mut self) {
         self.candidate_mod_vk = None;
         self.had_other_key = false;
-        for vk in 1..255 {
-            self.was_down[vk] = is_vk_down(vk as i32);
+        for (vk, slot) in self.was_down.iter_mut().enumerate().take(255).skip(1) {
+            *slot = is_vk_down(vk as i32);
         }
     }
 
