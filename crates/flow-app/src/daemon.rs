@@ -1685,13 +1685,16 @@ fn find_ready_staged_update_or_snapshot(
         && staged.is_file()
     {
         let sha = rt
-            .latest_manifest
-            .as_ref()
-            .map(|m| m.assets.exe.sha256.clone());
-        return Some((staged.clone(), ver.clone(), sha));
+            .snapshot
+            .staged_sha256
+            .clone()
+            .or_else(|| rt.latest_manifest.as_ref().map(|m| m.assets.exe.sha256.clone()));
+        if sha.is_some() {
+            return Some((staged.clone(), ver.clone(), sha));
+        }
     }
     drop(rt);
-    find_ready_staged_update(current_version()).map(|(v, p)| (p, v, None))
+    find_ready_staged_update(current_version()).map(|info| (info.path, info.version, Some(info.sha256)))
 }
 
 fn trigger_background_update_check(
@@ -1849,6 +1852,7 @@ fn run_download_into_runtime(runtime: &Arc<Mutex<UpdateRuntime>>, manifest: &Rel
         Ok(path) => {
             rt.snapshot.status = UpdateStatus::Downloaded;
             rt.snapshot.staged_path = Some(path);
+            rt.snapshot.staged_sha256 = Some(manifest.assets.exe.sha256.clone());
             rt.snapshot.percent = 100;
             rt.snapshot.downloaded_bytes = manifest.assets.exe.size_bytes;
             rt.snapshot.total_bytes = manifest.assets.exe.size_bytes;

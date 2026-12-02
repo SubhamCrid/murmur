@@ -2973,6 +2973,7 @@ impl MurmurHub {
                                     Ok(staged) => {
                                         snap.status = UpdateStatus::Downloaded;
                                         snap.staged_path = Some(staged);
+                                        snap.staged_sha256 = Some(manifest.assets.exe.sha256.clone());
                                         snap.percent = 100;
                                     }
                                     Err(e) => {
@@ -3002,11 +3003,29 @@ impl MurmurHub {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        if let (Some(staged), Some(ver)) = (
+        let Ok(target_exe) = std::env::current_exe() else {
+            return;
+        };
+        if let Some(verified) = flow_core::find_ready_staged_update(current_version()) {
+            if spawn_apply_update(
+                &verified.path,
+                &target_exe,
+                &verified.version,
+                Some(&verified.sha256),
+                RelaunchMode::DaemonAndUi,
+            )
+            .is_ok()
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            return;
+        }
+        if let (Some(staged), Some(ver), Some(sha)) = (
             self.update_state.staged_path.as_ref(),
             self.update_state.available_version.as_ref(),
-        ) && let Ok(target_exe) = std::env::current_exe()
-            && spawn_apply_update(staged, &target_exe, ver, None, RelaunchMode::DaemonAndUi).is_ok()
+            self.update_state.staged_sha256.as_ref(),
+        ) && spawn_apply_update(staged, &target_exe, ver, Some(sha), RelaunchMode::DaemonAndUi)
+            .is_ok()
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }

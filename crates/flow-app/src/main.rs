@@ -104,9 +104,7 @@ fn main() {
 }
 
 pub fn maybe_apply_staged_update_on_launch(relaunch_ui: bool) -> bool {
-    let Some((new_ver, staged_exe)) =
-        flow_core::find_ready_staged_update(flow_core::current_version())
-    else {
+    let Some(staged) = flow_core::find_ready_staged_update(flow_core::current_version()) else {
         return false;
     };
     let Ok(target_exe) = std::env::current_exe() else {
@@ -117,7 +115,13 @@ pub fn maybe_apply_staged_update_on_launch(relaunch_ui: bool) -> bool {
     } else {
         flow_core::RelaunchMode::Daemon
     };
-    match flow_core::spawn_apply_update(&staged_exe, &target_exe, &new_ver, None, relaunch) {
+    match flow_core::spawn_apply_update(
+        &staged.path,
+        &target_exe,
+        &staged.version,
+        Some(&staged.sha256),
+        relaunch,
+    ) {
         Ok(()) => true,
         Err(e) => {
             tracing::warn!(?e, "failed to launch staged update on startup");

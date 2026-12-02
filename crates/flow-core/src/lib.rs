@@ -38,8 +38,8 @@ pub use refiner::{
 pub use storage::{Storage, StorageError};
 pub use updater::{
     InstallMode, JournalAction, JournalState, RelaunchMode, ReleaseAsset, ReleaseAssets,
-    ReleaseManifest, SemVer, UpdateDownloadProgress, UpdateJournal, UpdateStateSnapshot,
-    UpdateStatus, canonical_signing_payload, check_and_advance_update_journal,
+    ReleaseManifest, SemVer, StagedUpdateInfo, UpdateDownloadProgress, UpdateJournal,
+    UpdateStateSnapshot, UpdateStatus, canonical_signing_payload, check_and_advance_update_journal,
     check_target_dir_writable, commit_update_journal, current_version, detect_install_mode,
     download_update_binary, fetch_latest_manifest, find_ready_staged_update, installed_dir,
     is_manifest_critical_for, pending_upgrade_previous_version, run_apply_update_cli,

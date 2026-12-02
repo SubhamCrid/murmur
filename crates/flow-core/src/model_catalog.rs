@@ -31,6 +31,84 @@ pub const MOONSHINE_STREAMING_FILES: &[&str] = &[
     "tokenizer.bin",
 ];
 
+pub fn moonshine_model_file_sha256(arch: MoonshineArch, file_name: &str) -> Option<&'static str> {
+    match (arch, file_name) {
+        (MoonshineArch::TinyStreaming, "adapter.ort") => {
+            Some("c5f9f7cc98c27a965d8e200816f7e5c07b892712bb30cf07444bbde4ffd38199")
+        }
+        (MoonshineArch::TinyStreaming, "cross_kv.ort") => {
+            Some("5f68900da4ea20f40fbe67bbec36399f0d47faedbd7198b29abd9dc5f472ef9f")
+        }
+        (MoonshineArch::TinyStreaming, "decoder_kv.ort") => {
+            Some("6564f2c9a19de44195a53e336e07d05108f14babab57105d623bb68b79572d75")
+        }
+        (MoonshineArch::TinyStreaming, "encoder.ort") => {
+            Some("617e403b2aae48f2474e0b148bf835deb9510bc8692efeabfe27203959a3256e")
+        }
+        (MoonshineArch::TinyStreaming, "frontend.model.ort") => {
+            Some("5662679f0e5758646d8eade3bc4b5d9ebda875feb6e696c0cc5f1a08fea2219e")
+        }
+        (MoonshineArch::TinyStreaming, "frontend.weights.ort") => {
+            Some("55c91d7efab9f7506d7d753131cba72145ff016be3447319fe414a31e13f25b4")
+        }
+        (MoonshineArch::TinyStreaming, "streaming_config.json") => {
+            Some("74fe5ddebd63b17caf59e8a3b18c17547ff7bce1642050edbb1c3962674f8950")
+        }
+        (MoonshineArch::TinyStreaming, "tokenizer.bin") => {
+            Some("6884b35fd6377d4c4d32336a0bc152f36b64d1e45b6503683cdc238250a8472d")
+        }
+        (MoonshineArch::SmallStreaming, "adapter.ort") => {
+            Some("100d4806a3ba19b739fa9ae5c952e4d5267983090eea4a085e08d3e0bfd6875b")
+        }
+        (MoonshineArch::SmallStreaming, "cross_kv.ort") => {
+            Some("aa0ed033b7065ef744c36dce00228c708b43f2f2410e8ec782a960105c8595f7")
+        }
+        (MoonshineArch::SmallStreaming, "decoder_kv.ort") => {
+            Some("e4fae3869851b861177b5e1619c77ec9262365b2747ec322298d11753e88b38d")
+        }
+        (MoonshineArch::SmallStreaming, "encoder.ort") => {
+            Some("f61486dc7b017cee99196366dcc977a173f45f2f387b0b7977695d0f0565d234")
+        }
+        (MoonshineArch::SmallStreaming, "frontend.model.ort") => {
+            Some("4a8d5ef7e99a5e3011dbf09ffac4176056587f2aec20f885d606b9f55fbed408")
+        }
+        (MoonshineArch::SmallStreaming, "frontend.weights.ort") => {
+            Some("5379f3dfebe849c6cbacf84f0aa7441956f9572efe1720d44aa267e7dff93056")
+        }
+        (MoonshineArch::SmallStreaming, "streaming_config.json") => {
+            Some("26f02b6afb22d60871a5efd85c3d38e569cc0ddb6c5eb6e93d3260152ae8a47a")
+        }
+        (MoonshineArch::SmallStreaming, "tokenizer.bin") => {
+            Some("6884b35fd6377d4c4d32336a0bc152f36b64d1e45b6503683cdc238250a8472d")
+        }
+        (MoonshineArch::MediumStreaming, "adapter.ort") => {
+            Some("cbc25da09b781d3c7e4519fe7e7869d47caa6659e73b7d6f3dcc00613a5947af")
+        }
+        (MoonshineArch::MediumStreaming, "cross_kv.ort") => {
+            Some("5a93856515ee2ba577ab968f1238a55b84e6d4cc55b005f7d82d618d7b2db0fc")
+        }
+        (MoonshineArch::MediumStreaming, "decoder_kv.ort") => {
+            Some("83916c35fe11999ab1034cbc840602268b4f054282d4d7e0376ff2e55dcd4810")
+        }
+        (MoonshineArch::MediumStreaming, "encoder.ort") => {
+            Some("29ceb7c83876b44a2c47200f5f864c602e4a91d80fd8a09b17246b5b64f2341d")
+        }
+        (MoonshineArch::MediumStreaming, "frontend.model.ort") => {
+            Some("70d3b8de94e3b8e3b81b0fbb019e32a67d3eb40a174292e0db2e3536bdd833ba")
+        }
+        (MoonshineArch::MediumStreaming, "frontend.weights.ort") => {
+            Some("627934b415c8db6f275a14e59ff419436b27279e00bbc8ea30a274973dfc6dec")
+        }
+        (MoonshineArch::MediumStreaming, "streaming_config.json") => {
+            Some("28e83b7a28e91472692a035e0dae3116422ae43aeb2bef5ed822c44ce89b88af")
+        }
+        (MoonshineArch::MediumStreaming, "tokenizer.bin") => {
+            Some("6884b35fd6377d4c4d32336a0bc152f36b64d1e45b6503683cdc238250a8472d")
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum LlmModelId {
     #[default]
@@ -595,8 +673,13 @@ where
         if cancel.load(Ordering::Relaxed) {
             return Err(InstallErr::Cancelled);
         }
+        let expected_sha = moonshine_model_file_sha256(arch, file_name).ok_or_else(|| {
+            InstallErr::Msg(format!("Missing pinned checksum for {model_slug}/{file_name}"))
+        })?;
         let dest_file = dest_dir.join(file_name);
-        if dest_file.is_file() && dest_file.metadata().is_ok_and(|m| m.len() > 0) {
+        if dest_file.is_file()
+            && verify_file_sha256(&dest_file, expected_sha).is_ok_and(|ok| ok)
+        {
             continue;
         }
         let url = format!(
@@ -606,7 +689,7 @@ where
         download_file_checked(
             &url,
             &dest_file,
-            None,
+            Some(expected_sha),
             CatalogTarget::Speech(arch),
             &stage,
             cancel,
@@ -916,6 +999,18 @@ mod tests {
         assert!(speech_fits_300mb_budget(MoonshineArch::TinyStreaming));
         assert!(speech_fits_300mb_budget(MoonshineArch::SmallStreaming));
         assert!(!speech_fits_300mb_budget(MoonshineArch::MediumStreaming));
+    }
+
+    #[test]
+    fn all_moonshine_model_files_have_valid_pinned_sha256() {
+        for &arch in MoonshineArch::all() {
+            for &file in MOONSHINE_STREAMING_FILES {
+                let sha = moonshine_model_file_sha256(arch, file)
+                    .expect("every Moonshine streaming file must have a pinned sha256");
+                assert_eq!(sha.len(), 64);
+                assert!(sha.chars().all(|c| c.is_ascii_hexdigit()));
+            }
+        }
     }
 
     #[test]

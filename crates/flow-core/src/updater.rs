@@ -216,6 +216,8 @@ pub struct UpdateStateSnapshot {
     pub percent: u8,
     pub speed_mbps: f64,
     pub staged_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_sha256: Option<String>,
     pub release_url: Option<String>,
     pub last_checked_unix: Option<u64>,
     pub rolled_back_from: Option<String>,
@@ -235,6 +237,7 @@ impl Default for UpdateStateSnapshot {
             percent: 0,
             speed_mbps: 0.0,
             staged_path: None,
+            staged_sha256: None,
             release_url: None,
             last_checked_unix: None,
             rolled_back_from: None,
@@ -289,6 +292,17 @@ pub fn updates_dir() -> PathBuf {
 
 pub fn staged_binary_path(version: &str) -> PathBuf {
     updates_dir().join(format!("murmur-staged-v{version}.exe"))
+}
+
+pub fn staged_manifest_path(version: &str) -> PathBuf {
+    updates_dir().join(format!("murmur-staged-v{version}.manifest.json"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedUpdateInfo {
+    pub version: String,
+    pub path: PathBuf,
+    pub sha256: String,
 }
 
 pub fn update_journal_path() -> PathBuf {
@@ -500,7 +514,9 @@ pub fn cleanup_stale_update_artifacts_in(
             let p = entry.path();
             if let Some(name) = p.file_name().and_then(|n| n.to_str())
                 && name.starts_with("murmur-staged-v")
-                && (name.ends_with(".exe") || name.ends_with(".part"))
+                && (name.ends_with(".exe")
+                    || name.ends_with(".part")
+                    || name.ends_with(".manifest.json"))
             {
                 let _ = fs::remove_file(p);
             }
@@ -508,13 +524,27 @@ pub fn cleanup_stale_update_artifacts_in(
     }
 }
 
-pub fn find_ready_staged_update(current_ver: &str) -> Option<(String, PathBuf)> {
-    let journal = UpdateJournal::load();
+pub fn find_ready_staged_update(current_ver: &str) -> Option<StagedUpdateInfo> {
+    find_ready_staged_update_in(
+        &updates_dir(),
+        &update_journal_path(),
+        current_ver,
+        RELEASE_SIGNING_PUBKEY_HEX,
+    )
+}
+
+pub fn find_ready_staged_update_in(
+    updates_root: &Path,
+    journal_path: &Path,
+    current_ver: &str,
+    pubkey_hex: &str,
+) -> Option<StagedUpdateInfo> {
+    let journal = UpdateJournal::load_from(journal_path);
     let current = SemVer::parse(current_ver).ok()?;
-    let Ok(entries) = fs::read_dir(updates_dir()) else {
+    let Ok(entries) = fs::read_dir(updates_root) else {
         return None;
     };
-    let mut best: Option<(SemVer, String, PathBuf)> = None;
+    let mut best: Option<(SemVer, StagedUpdateInfo)> = None;
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_file() {
@@ -535,11 +565,47 @@ pub fn find_ready_staged_update(current_ver: &str) -> Option<(String, PathBuf)> 
         let Ok(ver) = SemVer::parse(ver_str) else {
             continue;
         };
-        if ver > current && best.as_ref().is_none_or(|(b, _, _)| ver > *b) {
-            best = Some((ver, ver_str.to_string(), path));
+        if ver <= current {
+            continue;
+        }
+        let manifest_path = updates_root.join(format!("murmur-staged-v{ver_str}.manifest.json"));
+        let verified_sha = verify_staged_pair(&path, &manifest_path, ver_str, pubkey_hex);
+        let Some(sha256) = verified_sha else {
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(&manifest_path);
+            continue;
+        };
+        if best.as_ref().is_none_or(|(b, _)| ver > *b) {
+            best = Some((
+                ver,
+                StagedUpdateInfo {
+                    version: ver_str.to_string(),
+                    path,
+                    sha256,
+                },
+            ));
         }
     }
-    best.map(|(_, ver_str, path)| (ver_str, path))
+    best.map(|(_, info)| info)
+}
+
+fn verify_staged_pair(
+    exe_path: &Path,
+    manifest_path: &Path,
+    expected_ver: &str,
+    pubkey_hex: &str,
+) -> Option<String> {
+    let raw = fs::read_to_string(manifest_path).ok()?;
+    let manifest: ReleaseManifest = serde_json::from_str(&raw).ok()?;
+    if manifest.version != expected_ver {
+        return None;
+    }
+    verify_manifest_signature(&manifest, pubkey_hex).ok()?;
+    let actual_sha = sha256_file(exe_path).ok()?;
+    if !actual_sha.eq_ignore_ascii_case(&manifest.assets.exe.sha256) {
+        return None;
+    }
+    Some(manifest.assets.exe.sha256)
 }
 
 pub fn fetch_latest_manifest() -> Result<ReleaseManifest, String> {
@@ -740,10 +806,12 @@ where
     }
 
     let final_path = staged_binary_path(&manifest.version);
+    let manifest_path = staged_manifest_path(&manifest.version);
     if final_path.is_file()
         && let Ok(hash) = sha256_file(&final_path)
         && hash.eq_ignore_ascii_case(&manifest.assets.exe.sha256)
     {
+        write_staged_manifest(&manifest_path, manifest)?;
         return Ok(final_path);
     }
 
@@ -836,6 +904,7 @@ where
     }
     fs::rename(&part_path, &final_path)
         .map_err(|e| format!("failed to finalize staged binary: {e}"))?;
+    write_staged_manifest(&manifest_path, manifest)?;
 
     on_progress(UpdateDownloadProgress {
         downloaded_bytes: downloaded,
@@ -846,6 +915,18 @@ where
     });
 
     Ok(final_path)
+}
+
+fn write_staged_manifest(path: &Path, manifest: &ReleaseManifest) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(manifest)
+        .map_err(|e| format!("failed to serialize staged manifest: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json).map_err(|e| format!("failed to write staged manifest: {e}"))?;
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(&tmp, path).map_err(|e| format!("failed to commit staged manifest: {e}"))?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1643,6 +1724,47 @@ mod tests {
         let old_path = atomic_swap_binary(&src, &dst, Some(&expected)).unwrap();
         assert_eq!(fs::read(&dst).unwrap(), b"new-binary-bytes");
         assert_eq!(fs::read(&old_path).unwrap(), b"old-binary-bytes");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn find_ready_staged_update_requires_signed_manifest_and_matching_sha256() {
+        let tmp = std::env::temp_dir().join(format!("murmur_staged_verify_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let sk = SigningKey::from_bytes(&[9u8; 32]);
+        let pk_hex = hex_encode(&sk.verifying_key().to_bytes());
+        let journal_path = tmp.join("update_journal.json");
+
+        let valid_bytes = b"verified-staged-exe";
+        let valid_sha = format!("{:x}", Sha256::digest(valid_bytes));
+        let mut manifest = sample_manifest();
+        manifest.assets.exe.sha256 = valid_sha.clone();
+        let sig = sk.sign(canonical_signing_payload(&manifest).as_bytes());
+        manifest.signature = hex_encode(&sig.to_bytes());
+
+        let staged_exe = tmp.join("murmur-staged-v0.2.0.exe");
+        let staged_manifest = tmp.join("murmur-staged-v0.2.0.manifest.json");
+        fs::write(&staged_exe, valid_bytes).unwrap();
+        write_staged_manifest(&staged_manifest, &manifest).unwrap();
+
+        let found = find_ready_staged_update_in(&tmp, &journal_path, "0.1.0", &pk_hex)
+            .expect("valid signed staged binary should be accepted");
+        assert_eq!(found.version, "0.2.0");
+        assert_eq!(found.sha256, valid_sha);
+
+        // Tamper with staged exe bytes -> must be rejected and cleaned up.
+        fs::write(&staged_exe, b"tampered-bytes").unwrap();
+        assert!(find_ready_staged_update_in(&tmp, &journal_path, "0.1.0", &pk_hex).is_none());
+        assert!(!staged_exe.exists());
+        assert!(!staged_manifest.exists());
+
+        // Untrusted staged exe with no manifest -> rejected and cleaned up.
+        fs::write(&staged_exe, valid_bytes).unwrap();
+        assert!(find_ready_staged_update_in(&tmp, &journal_path, "0.1.0", &pk_hex).is_none());
+        assert!(!staged_exe.exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }
