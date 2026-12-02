@@ -93,8 +93,15 @@ jobs:
           RELEASE_NOTES: ${{ inputs.notes }}
         run: |
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
-          if (-not [string]::IsNullOrWhiteSpace($env:RELEASE_NOTES)) {
-            Set-Content -Path $notesFile -Value $env:RELEASE_NOTES -Encoding utf8
+          $notesText = $env:RELEASE_NOTES
+          if ([string]::IsNullOrWhiteSpace($notesText) -and "${{ github.event_name }}" -eq "push" -and "${{ github.ref_type }}" -eq "tag") {
+            $tagBody = (git for-each-ref --format="%(contents)" "refs/tags/${{ github.ref_name }}" | Out-String).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($tagBody) -and -not $tagBody.StartsWith("Release Murmur ")) {
+              $notesText = $tagBody
+            }
+          }
+          if (-not [string]::IsNullOrWhiteSpace($notesText)) {
+            Set-Content -Path $notesFile -Value $notesText -Encoding utf8
           } else {
             Set-Content -Path $notesFile -Value "" -Encoding utf8
           }

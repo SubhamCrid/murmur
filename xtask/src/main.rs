@@ -53,8 +53,8 @@ Murmur Release & Build Tooling (cargo xtask)
 Commands:
   cargo xtask icon                              Generate assets/murmur.ico
   cargo keygen [--force]                        Generate Ed25519 signing keypair
-  cargo bump <patch|minor|major|X.Y.Z> [--commit] [--push]
-                                                Bump workspace version & sync Cargo.lock
+  cargo bump <patch|minor|major|X.Y.Z> [--commit] [--push] [--tag] [--notes \"...\"]
+                                                Bump workspace version, sync Cargo.lock & optionally tag/push
   cargo build-release [--bump ...] [--skip-checks]
                                                 Run clippy/tests, locked release build & package dist/
   cargo release [--bump ...] [--commit] [--build] [--dry-run] [--force] [--critical]
@@ -300,6 +300,32 @@ fn cmd_version(args: &[String]) -> Result<()> {
         .unwrap_or("patch");
     let commit = args.iter().any(|a| a == "--commit");
     let push = args.iter().any(|a| a == "--push");
+    let tag = args.iter().any(|a| a == "--tag");
+
+    if tag && !commit {
+        bail!("--tag requires --commit so the tag points to the bumped version commit");
+    }
+    if push && !commit {
+        bail!("--push requires --commit");
+    }
+
+    let current_ver = read_workspace_version(&root)?;
+    let target_ver = compute_next_version(&current_ver, bump_arg)?;
+    let tag_name = format!("{TAG_PREFIX}{target_ver}");
+    if tag {
+        let tag_exists = git_output(&root, &["tag", "-l", &tag_name])
+            .map(|s| s.lines().any(|l| l.trim() == tag_name))
+            .unwrap_or(false);
+        if tag_exists {
+            bail!("Release tag '{tag_name}' already exists.");
+        }
+    }
+
+    let tag_msg = if tag {
+        resolve_bump_tag_message(args, &tag_name)?
+    } else {
+        String::new()
+    };
 
     let (old_ver, new_ver) = bump_workspace_version(&root, bump_arg)?;
 
@@ -332,16 +358,41 @@ fn cmd_version(args: &[String]) -> Result<()> {
                 ],
             )?;
         }
+        if tag {
+            git_checked(&root, &["tag", "-a", &tag_name, "-m", &tag_msg])?;
+        }
         if push {
             git_checked(&root, &["push", "origin", "HEAD"])?;
+            if tag {
+                git_checked(&root, &["push", "origin", &tag_name])?;
+            }
         }
     }
 
     println!("====================================================");
     println!("Murmur Version Bumped");
     println!("  Version: {old_ver} -> {new_ver} ({bump_arg})");
+    if tag {
+        println!("  Tag:     {tag_name}{}", if push { " (pushed -> CI release triggered)" } else { " (local)" });
+    }
     println!("====================================================");
     Ok(())
+}
+
+fn resolve_bump_tag_message(args: &[String], tag_name: &str) -> Result<String> {
+    if let Some(p) = flag_value(args, "--notes-file") {
+        let content = fs::read_to_string(p)?;
+        let trimmed = content.trim_start_matches('\u{FEFF}').trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    if let Some(notes) = flag_value(args, "--notes")
+        && !notes.trim().is_empty()
+    {
+        return Ok(notes.trim().to_string());
+    }
+    Ok(format!("Release Murmur {tag_name}"))
 }
 
 fn read_workspace_version(root: &Path) -> Result<String> {
@@ -1489,5 +1540,15 @@ mod tests {
         .unwrap();
         assert_eq!(custom, "### Custom\n- Item 1");
         let _ = fs::remove_file(&tmp);
+
+        assert_eq!(
+            resolve_bump_tag_message(&[], "windows-v0.1.3").unwrap(),
+            "Release Murmur windows-v0.1.3"
+        );
+        assert_eq!(
+            resolve_bump_tag_message(&["--notes".into(), "Fix bug".into()], "windows-v0.1.3")
+                .unwrap(),
+            "Fix bug"
+        );
     }
 }
