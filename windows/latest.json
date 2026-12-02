@@ -1,29 +1,29 @@
 {
-  "version": "0.1.2",
-  "tag": "windows-v0.1.2",
-  "publishedAt": "2026-12-02T00:36:39Z",
+  "version": "0.1.3",
+  "tag": "windows-v0.1.3",
+  "publishedAt": "2026-12-02T04:34:11Z",
   "minSupportedVersion": "0.1.0",
   "isCritical": false,
-  "changelog": "Persistent rotating logs & crash diagnostics, strict SHA-256 checks for staged updates and Moonshine models, non-blocking AI refinement so the floating bar & tray stay responsive, SQLite lock timeout hardening, and full LocalApp Data cleanup on --uninstall --purge-data.",
+  "changelog": "### Murmur v0.1.3\n- Performance, accuracy, and reliability improvements",
   "assets": {
     "exe": {
-      "fileName": "Murmur-v0.1.2-win64.exe",
-      "downloadUrl": "https://github.com/SubhamCrid/murmur/releases/download/windows-v0.1.2/Murmur-v0.1.2-win64.exe",
-      "sizeBytes": 9744896,
-      "sha256": "d9a9cbb8b081b8e55e8387b1a3aa23eaeb6ee43cfa24ea034f06e8c802641e71"
+      "fileName": "Murmur-v0.1.3-win64.exe",
+      "downloadUrl": "https://github.com/SubhamCrid/murmur/releases/download/windows-v0.1.3/Murmur-v0.1.3-win64.exe",
+      "sizeBytes": 9739264,
+      "sha256": "449be3d50db4cfaf13ba3258981a62c0c8754f8a32c95012b3b6363275822d99"
     },
     "zip": {
-      "fileName": "Murmur-v0.1.2-win64.zip",
-      "downloadUrl": "https://github.com/SubhamCrid/murmur/releases/download/windows-v0.1.2/Murmur-v0.1.2-win64.zip",
-      "sizeBytes": 4735834,
-      "sha256": "a20fb91d5fa34584bc575275ab0f7747b66fc269902d316a0ac6bf41b3061034"
+      "fileName": "Murmur-v0.1.3-win64.zip",
+      "downloadUrl": "https://github.com/SubhamCrid/murmur/releases/download/windows-v0.1.3/Murmur-v0.1.3-win64.zip",
+      "sizeBytes": 4729614,
+      "sha256": "c3c27b76079e22ec6f66b69674f30de7d2834d05142d7710910f705dbd8e8c91"
     },
     "setup": {
-      "fileName": "Murmur-Setup-v0.1.2.exe",
-      "downloadUrl": "https://github.com/SubhamCrid/murmur/releases/download/windows-v0.1.2/Murmur-Setup-v0.1.2.exe",
-      "sizeBytes": 15579136,
-      "sha256": "d24ee471b37dbe9922a16111e063a8f4ae56c0b4a9c222aac0dca513166efff4"
+      "fileName": "Murmur-Setup-v0.1.3.exe",
+      "downloadUrl": "https://github.com/SubhamCrid/murmur/releases/download/windows-v0.1.3/Murmur-Setup-v0.1.3.exe",
+      "sizeBytes": 15574528,
+      "sha256": "7813a3e487d3a5d95cb133e132e391cbbb03bc46b0920e9d4f7b42fc4abaf032"
     }
   },
-  "signature": "dd42828c96e92202cff920dd5622bfafbd612875fa2942db1ea640f22b1b4d66f141105899b0ad1135fc2157b755390bc0e17e02020f26edd3ca539f11b18f00"
+  "signature": "d8f7e3248c049171fb5b7a0b14f502f58f695c38b741e4414b59c81bdabf97b7d389dd362bf97f6df7655d98f6d7455e67929e1e2eac89293f1f97141009eb0e"
 }
