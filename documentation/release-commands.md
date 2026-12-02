@@ -2,41 +2,39 @@
 
 All release commands are defined in `.cargo/config.toml` and implemented in `xtask/src/main.rs`.
 
-## Prerequisites (One-Time Setup)
+## Prerequisites
 
-1. **Signing key**: `.keys/murmur-release.key` (generated via `cargo keygen`; public key embedded in `crates/flow-core/src/updater_pubkey.rs`). Back up the `.keys/` file offline.
-2. **GitHub credentials**: Add `GITHUB_TOKEN` to `.env` (see `.env.example`) or run `gh auth login`.
-3. **Clean `main` branch**: Commit or stash pending work before releasing (`git status -s` should be empty).
+* **For Cloud Releases (GitHub Actions):**
+  1. Repository secret `MURMUR_SIGNING_KEY` set to your `.keys/murmur-release.key` hex string.
+  2. Workflow permissions set to **Read and write permissions** (**Settings → Actions → General**).
+* **For Local Releases (`cargo release`):**
+  1. `.keys/murmur-release.key` present locally (generated via `cargo keygen`; public key embedded in `crates/flow-core/src/updater_pubkey.rs`).
+  2. `GITHUB_TOKEN` in `.env` (see `.env.example`) or `gh auth login`.
+  3. Clean `main` branch (`git status -s` empty).
 
 ---
 
 ## Release Workflows
 
-### Option A — Step-by-Step (Bump → Build → Release)
+### Option A — Local Bump → Cloud Build & Release (Recommended — Zero `git pull` Needed)
 
-Use this when you want to bump the version first, inspect or test the build, and publish separately:
+Bump locally right after committing your work, and let GitHub Actions compile, sign, and publish in the cloud—your local `main` stays 100% in sync with `origin/main`:
 
 ```powershell
-# 1. Ensure main is clean and up to date
-git status -s
-git pull origin main
-
-# 2. Bump version in Cargo.toml, sync Cargo.lock, and commit to main
-cargo bump patch --commit          # or: minor | major | 0.2.0
-
-# 3. Run clippy + tests, build locked binaries, and package dist/vX.Y.Z/
-cargo build-release
-
-# 4. (Optional) Preview signed manifest without modifying git or GitHub
-cargo release --dry-run
-
-# 5. Push main, update orphan `releases` branch, tag windows-vX.Y.Z, upload release assets, purge & verify CDN
-cargo release --notes "Summary of changes"
+# Bumps Cargo.toml + Cargo.lock, commits to main, tags windows-vX.Y.Z, and pushes both
+cargo bump patch --commit --push --tag --notes "Summary of changes"
 ```
+*(Replace `patch` with `minor`, `major`, or `0.2.0`; `--notes` is optional. Pushing the `windows-vX.Y.Z` tag automatically triggers `.github/workflows/release.yml`.)*
 
-### Option B — One-Command Local Release
+### Option B — One-Click GitHub Actions Release (Cloud UI)
 
-Runs every step above—clean-tree check, version bump + commit, `clippy`, `test`, `--locked` build, signing, GitHub Release upload, and CDN purge/verify—in one command from a clean `main`:
+Open **GitHub → Actions → Release → Run workflow**, choose `bump` (`patch`, `minor`, `major`, or `none`), optionally enter `notes`, and click **Run workflow**.
+
+*(Note: if `bump` is not `none`, GitHub commits the version bump onto `origin/main`—run `git pull origin main` locally before your next commit.)*
+
+### Option C — One-Command Local Release
+
+Runs every step on your local PC—clean-tree check, version bump + commit, `clippy`, `test`, `--locked` build, signing, GitHub Release upload, and CDN purge/verify—from a clean `main`:
 
 ```powershell
 cargo release --bump patch --commit --build --notes "Summary of changes"
@@ -44,15 +42,15 @@ cargo release --bump patch --commit --build --notes "Summary of changes"
 
 *(Replace `patch` with `minor`, `major`, or an explicit version like `0.2.0`. Add `--critical` for important updates.)*
 
-### Option C — One-Click GitHub Actions Release (Cloud Build & Publish)
+### Option D — Step-by-Step Local Release
 
-With `MURMUR_SIGNING_KEY` added to GitHub Repository Secrets and workflow **Read and write permissions** enabled:
-
-1. Open **GitHub → Actions → Release → Run workflow**.
-2. Pick `bump` (`patch`, `minor`, `major`, or `none`), optionally paste release `notes`, and click **Run workflow**.
-3. `release.yml` bumps & commits to `main`, runs `clippy` + tests, builds `--locked` binaries on `windows-latest`, signs `windows/latest.json`, updates `releases`, tags `windows-vX.Y.Z`, uploads the GitHub Release, and purges jsDelivr CDN.
-
-*(You can also still trigger a release by bumping `Cargo.toml` on `main` and pushing a matching `windows-vX.Y.Z` tag.)*
+```powershell
+git status -s
+cargo bump patch --commit          # Bump version & sync Cargo.lock
+cargo build-release                # Run clippy + tests & package dist/vX.Y.Z/
+cargo release --dry-run            # Preview signed manifest without modifying git/GitHub
+cargo release --notes "Summary"    # Tag, upload release assets, update `releases` & verify CDN
+```
 
 ---
 
@@ -67,7 +65,10 @@ Updates `[workspace.package] version` in `Cargo.toml` and refreshes `Cargo.lock`
 | `patch` / `minor` / `major` | Increments the corresponding SemVer segment (`patch` is default). |
 | `<X.Y.Z>` | Sets an explicit version (e.g. `0.2.0` or `0.2.0-rc.1`). |
 | `--commit` | Stages and commits `Cargo.toml` and `Cargo.lock` to `main`. |
-| `--push` | Pushes the commit to `origin HEAD` (requires `--commit`). |
+| `--tag` | Creates annotated tag `windows-vX.Y.Z` on the bump commit (requires `--commit`). |
+| `--notes "<text>"` | Release notes stored in the annotated tag (automatically used by `release.yml`). |
+| `--notes-file <path>` | Reads tag release notes from a file (used with `--tag`). |
+| `--push` | Pushes `main` (and `windows-vX.Y.Z` if `--tag` is set) to `origin` (requires `--commit`). |
 
 ### `cargo build-release` (`cargo xtask build`)
 

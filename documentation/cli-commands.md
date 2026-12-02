@@ -14,8 +14,10 @@
 | `murmur.exe --install-preset <full\|speech\|tiny\|none>` | Installs a starter model/runtime bundle headlessly (`full` = Small Speech + Local AI) and marks onboarding complete. |
 | `murmur.exe --quit` | Stops the daemon cleanly. Applies any staged update silently without relaunching. |
 | `murmur.exe --uninstall` | Removes `%LOCALAPPDATA%\Programs\Murmur`, shortcuts, and registry entries (keeps user data). |
-| `murmur.exe --uninstall --purge-data` | Full uninstall including `%LOCALAPPDATA%\Murmur` (database, models, update state). |
+| `murmur.exe --uninstall --purge-data` | Full uninstall including `%LOCALAPPDATA%\Murmur` (database, models, logs, update state). |
 | `murmur.exe --help` / `-h` | Prints CLI usage. |
+
+> **Diagnostics & Logs:** Daemon, UI, worker, and panic logs are written automatically to `%LOCALAPPDATA%\Murmur\Murmur\data\logs\` (`murmur-daemon.log`, `murmur-ui.log`, `murmur-worker.log`, and `murmur-crash.log`, rotating at 2 MB).
 
 <details>
 <summary>Internal service & updater flags (invoked automatically by Murmur)</summary>

@@ -57,16 +57,17 @@ cargo build --release
 
 ## Versioning, Packaging & Releasing
 
-Murmur hosts signed manifests on an orphan `releases` branch (`windows/latest.json`) and binary assets on GitHub Releases (`windows-vX.Y.Z`). Copy `.env.example` to `.env` with `GITHUB_TOKEN` (or run `gh auth login`) before releasing.
+Murmur hosts signed manifests on an orphan `releases` branch (`windows/latest.json`) and binary assets on GitHub Releases (`windows-vX.Y.Z`). CI runs automatically on every push/PR to `main` via GitHub Actions.
 
-**Step-by-step (bump, build, then release):**
+**Recommended — Local Bump → Cloud Build & Release (zero `git pull` needed):**
 ```powershell
-cargo bump patch --commit                 # Bump version, sync Cargo.lock, commit to main
-cargo build-release                       # Run clippy + tests, build --locked binaries into dist/
-cargo release --notes "Release summary"   # Tag, upload GitHub Release, update `releases` & verify CDN
+cargo bump patch --commit --push --tag --notes "Release summary"
 ```
+This bumps `Cargo.toml` + `Cargo.lock` locally, commits to `main`, creates `windows-vX.Y.Z`, and pushes both—GitHub Actions (`release.yml`) automatically builds `--locked` `.exe`/`.zip`/`Setup.exe`, signs `windows/latest.json`, publishes the GitHub Release, updates `releases`, and purges jsDelivr CDN.
 
-**Or in one command (from a clean `main`):**
+**Or trigger manually on GitHub:** Open **Actions → Release → Run workflow** (note: bumping in the cloud adds a commit to `origin/main` that you'll `git pull` later).
+
+**Or build & release locally** (requires `GITHUB_TOKEN` in `.env` or `gh auth login`, plus `.keys/murmur-release.key`):
 ```powershell
 cargo release --bump patch --commit --build --notes "Release summary"
 ```

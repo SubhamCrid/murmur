@@ -23,7 +23,17 @@ Run these checks before starting a release:
    - Confirm `.env` contains `GITHUB_TOKEN` (or `gh auth status` is logged in).
    - **Never** print or log `GITHUB_TOKEN` or `.keys/murmur-release.key` contents.
 
-## 2. Standard One-Command Release (From Clean `main`)
+## 2. Cloud Release via Local Bump + Tag Push (Recommended, Zero `git pull` Needed)
+When `main` is clean and GitHub Actions (`MURMUR_SIGNING_KEY` secret + Read/Write workflow permissions) is configured:
+
+```powershell
+cargo bump patch --commit --push --tag --notes "Concise summary of changes"
+```
+- Replace `patch` with `minor`, `major`, or an explicit semver like `0.2.0`.
+- Pushing `windows-vX.Y.Z` automatically triggers `.github/workflows/release.yml` on `windows-latest`, which builds `--locked`, signs `windows/latest.json`, updates `releases`, publishes the GitHub Release, and purges CDN while keeping local `main` in sync with `origin/main`.
+- For critical updates or cloud-only `Run workflow`, trigger **Actions → Release → Run workflow** (`critical: true` if needed).
+
+## 3. Standard One-Command Local Release (From Clean `main`)
 When `main` is clean and you want to bump, commit the bump, run all checks, build locked binaries, sign, publish to GitHub Releases + orphan `releases` branch, and verify CDN:
 
 ```powershell
@@ -49,7 +59,7 @@ cargo release --bump patch --commit --build --notes "### What's New`n- Concise s
 9. Creates GitHub Release `windows-vX.Y.Z` and uploads the 3 binaries plus `windows-latest.json`.
 10. Purges jsDelivr CDN (`@releases`) and runs CDN verification.
 
-## 3. Releasing Current Version Without Bumping (e.g. Initial `v0.1.0`)
+## 4. Releasing Current Version Without Bumping (e.g. Initial `v0.1.0`)
 If `Cargo.toml` is already at the target version and committed on `main`:
 ```powershell
 cargo build-release
@@ -57,13 +67,13 @@ cargo release --dry-run
 cargo release --notes "### Murmur v0.1.0`n- Initial Windows release"
 ```
 
-## 4. Build-Only (No GitHub Publish)
+## 5. Build-Only (No GitHub Publish)
 ```powershell
 cargo build-release                  # Uses current Cargo.toml version
 cargo build-release --bump patch     # Bumps version locally, runs gates, packages dist/
 ```
 
-## 5. CDN & Manifest Verification / Recovery
+## 6. CDN & Manifest Verification / Recovery
 - Verify Raw GitHub, jsDelivr CDN, and Ed25519 signature:
   ```powershell
   cargo verify-cdn
