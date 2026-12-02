@@ -31,10 +31,7 @@ fn main() {
     }
 
     if args.iter().any(|a| a == "--worker") {
-        tracing_subscriber::fmt()
-            .with_writer(std::io::stderr)
-            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-            .init();
+        init_component_logging("worker", true);
         if let Err(e) = worker::run_worker() {
             tracing::error!(?e, "worker exited with error");
             std::process::exit(1);
@@ -63,12 +60,10 @@ fn main() {
         }
     }
 
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+    let is_ui = args.iter().any(|a| a == "--ui");
+    init_component_logging(if is_ui { "ui" } else { "daemon" }, cfg!(debug_assertions));
 
-    if args.iter().any(|a| a == "--ui") {
+    if is_ui {
         if flow_core::pipe_win::focus_existing_ui_window() {
             return;
         }
@@ -427,6 +422,18 @@ fn run_uninstall(args: &[String], purge_data: bool) -> Result<(), String> {
 
     println!("Murmur uninstalled cleanly.");
     Ok(())
+}
+
+fn init_component_logging(component: &'static str, mirror_stderr: bool) {
+    flow_core::install_panic_hook(component);
+    let writer = flow_core::RotatingLogWriter::for_component(component, mirror_stderr);
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,wgpu=warn,eframe=warn,egui=warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(mirror_stderr)
+        .with_env_filter(filter)
+        .try_init();
 }
 
 #[cfg(target_os = "windows")]

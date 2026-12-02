@@ -1,6 +1,7 @@
 pub mod config;
 pub mod ipc;
 pub mod llm_worker;
+pub mod logging;
 pub mod model_catalog;
 #[cfg(target_os = "windows")]
 pub mod pipe_win;
@@ -18,6 +19,7 @@ pub use config::{
 };
 pub use ipc::{DaemonStatus, IpcRequest, IpcResponse, PIPE_NAME};
 pub use llm_worker::LlmWorkerManager;
+pub use logging::{RotatingLogWriter, install_panic_hook, logs_dir};
 pub use model_catalog::{
     CatalogTarget, DownloadProgress, InstallOutcome, LlmCatalogInfo, LlmModelId, candidate_roots,
     check_disk_space_mb, install_catalog_target, is_llm_ready, is_moonshine_runtime_installed,
