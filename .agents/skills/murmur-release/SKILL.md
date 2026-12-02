@@ -19,8 +19,8 @@ Run these checks before starting a release:
    ```
    All intended source changes must be committed on `main` first. (`cargo release` refuses to run on a dirty working tree unless `--allow-dirty` is explicitly passed for local dry tests.)
 2. **Signing key & GitHub credentials**:
-   - Confirm `.keys/murmur-release.key` exists (or `MURMUR_SIGNING_KEY` is set) and matches `RELEASE_SIGNING_PUBKEY_HEX` in `crates/flow-core/src/updater_pubkey.rs`.
-   - Confirm `.env` contains `GITHUB_TOKEN` (or `gh auth status` is logged in).
+   - **Cloud releases (default via `cargo bump ... --push --tag`):** Signing uses the `MURMUR_SIGNING_KEY` GitHub secret and `GITHUB_TOKEN` inside `.github/workflows/release.yml` (no local `.env` or `.keys/` needed).
+   - **Local releases (`cargo release`):** Confirm `.keys/murmur-release.key` exists (or `MURMUR_SIGNING_KEY` is set) matching `RELEASE_SIGNING_PUBKEY_HEX` in `crates/flow-core/src/updater_pubkey.rs`, and `.env` contains `GITHUB_TOKEN` (or `gh auth status` is logged in).
    - **Never** print or log `GITHUB_TOKEN` or `.keys/murmur-release.key` contents.
 
 ## 2. Cloud Release via Local Bump + Tag Push (Recommended, Zero `git pull` Needed)
