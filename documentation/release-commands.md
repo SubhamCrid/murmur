@@ -34,7 +34,7 @@ cargo release --dry-run
 cargo release --notes "Summary of changes"
 ```
 
-### Option B — One-Command Release (Preferred)
+### Option B — One-Command Local Release
 
 Runs every step above—clean-tree check, version bump + commit, `clippy`, `test`, `--locked` build, signing, GitHub Release upload, and CDN purge/verify—in one command from a clean `main`:
 
@@ -43,6 +43,16 @@ cargo release --bump patch --commit --build --notes "Summary of changes"
 ```
 
 *(Replace `patch` with `minor`, `major`, or an explicit version like `0.2.0`. Add `--critical` for important updates.)*
+
+### Option C — One-Click GitHub Actions Release (Cloud Build & Publish)
+
+With `MURMUR_SIGNING_KEY` added to GitHub Repository Secrets and workflow **Read and write permissions** enabled:
+
+1. Open **GitHub → Actions → Release → Run workflow**.
+2. Pick `bump` (`patch`, `minor`, `major`, or `none`), optionally paste release `notes`, and click **Run workflow**.
+3. `release.yml` bumps & commits to `main`, runs `clippy` + tests, builds `--locked` binaries on `windows-latest`, signs `windows/latest.json`, updates `releases`, tags `windows-vX.Y.Z`, uploads the GitHub Release, and purges jsDelivr CDN.
+
+*(You can also still trigger a release by bumping `Cargo.toml` on `main` and pushing a matching `windows-vX.Y.Z` tag.)*
 
 ---
 
@@ -84,6 +94,8 @@ Publishes signed manifests (`windows/latest.json`, `version.json`, `README.md`) 
 | `--force` | Overwrites an existing `windows-vX.Y.Z` tag and GitHub Release. |
 | `--allow-dirty` | Bypasses the clean-working-tree check (local testing only). |
 | `--skip-checks` | Skips `clippy` and `test` when used with `--build`. |
+| `--ci-release` | CI mode: skips pushing to `main` (for PR-protected branches) while publishing to `releases` and GitHub Releases. |
+| `--tag <tag>` | Validates that the pushed tag matches `windows-v{Cargo.toml version}` and skips re-creating/re-pushing the tag. |
 | `--no-push` | Writes local `releases` branch and tag without pushing to `origin`. |
 
 ### Key, CDN & Utility Commands

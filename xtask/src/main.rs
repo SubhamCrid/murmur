@@ -58,7 +58,7 @@ Commands:
   cargo build-release [--bump ...] [--skip-checks]
                                                 Run clippy/tests, locked release build & package dist/
   cargo release [--bump ...] [--commit] [--build] [--dry-run] [--force] [--critical]
-                [--allow-dirty] [--notes \"...\"] [--notes-file <path>] [--no-push]
+                [--allow-dirty] [--ci-release] [--tag <tag>] [--notes \"...\"] [--notes-file <path>] [--no-push]
                                                 Publish GitHub Release + orphan `releases` manifests
   cargo purge-cdn [paths...]                    Invalidate jsDelivr CDN cache (@releases)
   cargo verify-cdn                              Verify Raw GitHub, jsDelivr & GitHub Releases health"
@@ -587,6 +587,9 @@ fn cmd_release(args: &[String]) -> Result<()> {
     let do_commit = args.iter().any(|a| a == "--commit");
     let allow_dirty = args.iter().any(|a| a == "--allow-dirty");
     let skip_checks = args.iter().any(|a| a == "--skip-checks");
+    let ci_release = args.iter().any(|a| a == "--ci-release");
+    let expected_tag = flag_value(args, "--tag");
+    let triggered_by_tag = expected_tag.is_some();
     let bump = flag_value(args, "--bump");
 
     // Pre-flight checks BEFORE mutating version or running long builds.
@@ -624,7 +627,7 @@ fn cmd_release(args: &[String]) -> Result<()> {
     }
 
     let version = read_workspace_version(&root)?;
-    let tag_name = format!("{TAG_PREFIX}{version}");
+    let tag_name = validate_ci_release_tag(expected_tag.as_deref(), &version)?;
 
     let dist_dir = root.join("dist").join(format!("v{version}"));
     let exe_name = format!("Murmur-v{version}-win64.exe");
@@ -646,7 +649,12 @@ fn cmd_release(args: &[String]) -> Result<()> {
     let tag_exists = git_output(&root, &["tag", "-l", &tag_name])
         .map(|s| s.lines().any(|l| l.trim() == tag_name))
         .unwrap_or(false);
-    if tag_exists && !force {
+    if tag_exists && !force && !triggered_by_tag {
+        if ci_release {
+            bail!(
+                "Release tag '{tag_name}' already exists. Bump Cargo.toml via PR first or enable 'force'."
+            );
+        }
         println!("Release tag '{tag_name}' already exists. Pass --force to overwrite.");
         return Ok(());
     }
@@ -708,7 +716,8 @@ fn cmd_release(args: &[String]) -> Result<()> {
     }
 
     // Ensure current branch commits (e.g. from `--commit`) are pushed before tagging.
-    if !no_push {
+    // In `--ci-release` mode, `main` is PR-protected and must not receive direct pushes.
+    if !no_push && !ci_release {
         git_checked(&root, &["push", "origin", "HEAD"])?;
     }
 
@@ -723,18 +732,21 @@ fn cmd_release(args: &[String]) -> Result<()> {
     )?;
 
     // 2. Tag `main` HEAD (never commits release manifests to `main`) and push tag.
-    if tag_exists && force {
-        let _ = git_checked(&root, &["tag", "-d", &tag_name]);
-    }
-    git_checked(
-        &root,
-        &["tag", "-a", &tag_name, "-m", &format!("Release Murmur {tag_name}")],
-    )?;
-    if !no_push {
-        if force {
-            git_checked(&root, &["push", "origin", &tag_name, "--force"])?;
-        } else {
-            git_checked(&root, &["push", "origin", &tag_name])?;
+    // When triggered by pushing a tag (`--tag`), the tag already exists on `origin`.
+    if !triggered_by_tag {
+        if tag_exists && force {
+            let _ = git_checked(&root, &["tag", "-d", &tag_name]);
+        }
+        git_checked(
+            &root,
+            &["tag", "-a", &tag_name, "-m", &format!("Release Murmur {tag_name}")],
+        )?;
+        if !no_push {
+            if force {
+                git_checked(&root, &["push", "origin", &tag_name, "--force"])?;
+            } else {
+                git_checked(&root, &["push", "origin", &tag_name])?;
+            }
         }
     }
 
@@ -811,11 +823,30 @@ fn make_asset(tag_name: &str, file_name: &str, file_path: &Path) -> Result<Relea
     })
 }
 
+fn validate_ci_release_tag(expected_tag: Option<&str>, version: &str) -> Result<String> {
+    let tag_name = format!("{TAG_PREFIX}{version}");
+    if let Some(exp) = expected_tag {
+        let trimmed = exp.trim();
+        if trimmed != tag_name {
+            bail!(
+                "Release tag '{trimmed}' does not match Cargo.toml workspace version '{version}' (expected '{tag_name}'). Bump Cargo.toml via PR before tagging."
+            );
+        }
+    }
+    Ok(tag_name)
+}
+
 fn resolve_changelog(args: &[String], version: &str) -> Result<String> {
     if let Some(p) = flag_value(args, "--notes-file") {
-        return Ok(fs::read_to_string(p)?);
+        let content = fs::read_to_string(p)?;
+        let trimmed = content.trim_start_matches('\u{FEFF}').trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
     }
-    if let Some(notes) = flag_value(args, "--notes") {
+    if let Some(notes) = flag_value(args, "--notes")
+        && !notes.trim().is_empty()
+    {
         return Ok(notes);
     }
     Ok(format!(
@@ -1431,5 +1462,32 @@ mod tests {
             compute_last_critical_version("0.1.4", true, Some(&v013)),
             Some("0.1.4".to_string())
         );
+    }
+
+    #[test]
+    fn ci_release_tag_validation_and_notes_file_fallback_work() {
+        assert_eq!(
+            validate_ci_release_tag(Some("windows-v0.1.2"), "0.1.2").unwrap(),
+            "windows-v0.1.2"
+        );
+        assert!(validate_ci_release_tag(Some("windows-v0.1.3"), "0.1.2").is_err());
+
+        let tmp = std::env::temp_dir().join(format!("murmur_notes_test_{}.md", std::process::id()));
+        fs::write(&tmp, "\u{FEFF}  \n").unwrap();
+        let fallback = resolve_changelog(
+            &["--notes-file".into(), tmp.display().to_string()],
+            "0.1.2",
+        )
+        .unwrap();
+        assert!(fallback.contains("Murmur v0.1.2"));
+
+        fs::write(&tmp, "### Custom\n- Item 1\n").unwrap();
+        let custom = resolve_changelog(
+            &["--notes-file".into(), tmp.display().to_string()],
+            "0.1.2",
+        )
+        .unwrap();
+        assert_eq!(custom, "### Custom\n- Item 1");
+        let _ = fs::remove_file(&tmp);
     }
 }

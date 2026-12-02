@@ -1,0 +1,131 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "windows-v*"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump (select 'none' to release current Cargo.toml version)"
+        required: true
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+          - none
+      notes:
+        description: "Release changelog (Markdown). Leave blank for default summary."
+        required: false
+        default: ""
+        type: string
+      critical:
+        description: "Mark as critical update (highlights update in UI/tray)"
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: "Dry run (build & sign verification only, no GitHub Release, commit, or push)"
+        required: false
+        default: false
+        type: boolean
+      force:
+        description: "Overwrite an existing release/tag if one already exists"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-windows:
+    name: Build, Sign & Publish (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure Git bot identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            xtask
+
+      - name: Verify signing secret is configured
+        shell: pwsh
+        env:
+          SIGNING_KEY: ${{ secrets.MURMUR_SIGNING_KEY }}
+          IS_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if ($env:IS_DRY_RUN -ne "true" -and [string]::IsNullOrWhiteSpace($env:SIGNING_KEY)) {
+            Write-Error "Missing repository secret MURMUR_SIGNING_KEY. Add it under Settings -> Secrets and variables -> Actions."
+            exit 1
+          }
+
+      - name: Bump, check, build --locked binaries, sign & publish
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MURMUR_SIGNING_KEY: ${{ secrets.MURMUR_SIGNING_KEY }}
+          RELEASE_NOTES: ${{ inputs.notes }}
+        run: |
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          if (-not [string]::IsNullOrWhiteSpace($env:RELEASE_NOTES)) {
+            Set-Content -Path $notesFile -Value $env:RELEASE_NOTES -Encoding utf8
+          } else {
+            Set-Content -Path $notesFile -Value "" -Encoding utf8
+          }
+
+          $releaseArgs = @("--build", "--notes-file", $notesFile)
+
+          if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref_type }}" -eq "tag") {
+            $releaseArgs += @("--ci-release", "--tag", "${{ github.ref_name }}")
+          } elseif ("${{ inputs.bump }}" -ne "none" -and -not [string]::IsNullOrWhiteSpace("${{ inputs.bump }}")) {
+            $releaseArgs += @("--bump", "${{ inputs.bump }}")
+            if ("${{ inputs.dry_run }}" -ne "true") {
+              $releaseArgs += "--commit"
+            }
+          }
+
+          if ("${{ inputs.critical }}" -eq "true") {
+            $releaseArgs += "--critical"
+          }
+          if ("${{ inputs.dry_run }}" -eq "true") {
+            $releaseArgs += @("--dry-run", "--allow-dirty")
+          }
+          if ("${{ inputs.force }}" -eq "true") {
+            $releaseArgs += "--force"
+          }
+
+          cargo release @releaseArgs
+
+      - name: Upload SHA256SUMS.txt artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-checksums
+          path: dist/v*/SHA256SUMS.txt
+          if-no-files-found: ignore
