@@ -412,9 +412,17 @@ fn run_uninstall(args: &[String], purge_data: bool) -> Result<(), String> {
 
     if purge_data {
         if let Some(root) = flow_core::model_catalog::local_app_data_root()
-            && let Some(parent) = root.parent()
+            && let Some(app_dir) = root.parent()
         {
-            let _ = std::fs::remove_dir_all(parent);
+            let _ = std::fs::remove_dir_all(app_dir);
+            if let Some(org_dir) = app_dir.parent()
+                && org_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("Murmur"))
+            {
+                let _ = std::fs::remove_dir(org_dir);
+            }
         }
     } else {
         println!("Preserved local history, dictionary, and models in %LOCALAPPDATA%\\Murmur.");

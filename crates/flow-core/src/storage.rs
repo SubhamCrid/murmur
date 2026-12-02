@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use directories::ProjectDirs;
 use os_bridge::PasteShortcut;
@@ -62,6 +63,7 @@ impl Storage {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         let storage = Self { conn };
         storage.migrate()?;
@@ -694,6 +696,31 @@ mod tests {
         let restored = Storage::open(&bak).unwrap();
         assert_eq!(restored.list_notes().unwrap()[0].body, "Before upgrade");
         drop(restored);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn concurrent_connections_complete_writes_under_busy_timeout() {
+        let tmp = std::env::temp_dir().join(format!("murmur_db_busy_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("murmur.db");
+
+        let db1 = Storage::open(&db_path).unwrap();
+        let p2 = db_path.clone();
+        let h = std::thread::spawn(move || {
+            let db2 = Storage::open(&p2).unwrap();
+            for i in 0..20 {
+                db2.add_note(&format!("T2-{i}"), "body").unwrap();
+            }
+        });
+        for i in 0..20 {
+            db1.add_note(&format!("T1-{i}"), "body").unwrap();
+        }
+        h.join().unwrap();
+        assert_eq!(db1.list_notes().unwrap().len(), 40);
+        drop(db1);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
