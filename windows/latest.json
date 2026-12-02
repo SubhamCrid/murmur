@@ -1,29 +1,29 @@
 {
-  "version": "0.1.1",
-  "tag": "windows-v0.1.1",
-  "publishedAt": "2026-11-30T16:17:20Z",
+  "version": "0.1.2",
+  "tag": "windows-v0.1.2",
+  "publishedAt": "2026-12-02T00:36:39Z",
   "minSupportedVersion": "0.1.0",
   "isCritical": false,
-  "changelog": "### What's New in Murmur v0.1.1\n\n#### Out-of-the-Box Setup & First-Launch Guide\n- **3-Step Onboarding**: Guided first-run setup for **Models** (defaults to *Full Capability*: Moonshine Small Streaming + LFM2.5 350M Local AI + llama.cpp, plus *Speech Only*, *Ultra-Light*, and *Custom* options), **Mic & Shortcuts** (live input meter, `Hybrid`/`Hold`/`Tap` trigger modes, and an interactive **Try it right here** practice box), and **Ready** quick-start guide with `(i)` tooltips throughout.\n- **Resumable Downloads & Pre-Flight Checks**: Supports HTTP `Range` resumable `.part` downloads with automatic retries, pre-download disk-space checks, and atomic extraction.\n- **Launch-Time Capability Check**: Checks speech runtime DLLs, speech models, Local AI, microphone, and global hotkeys at startup with one-click fixes on Home and expanded rows in **Shortcuts & Help → Local Runtime Diagnostics**.\n- **Installer Defaults & Silent Presets**: `Murmur-Setup` now enables **Launch Murmur at Windows sign-in** by default (`--background`), auto-closes cleanly on finish, and supports `--preset <full|speech|tiny|none>` and `--no-startup` in `--silent` / `/S` mode.\n\n#### Reliability & Lifecycle Fixes\n- **Fixed Installed Runtime & Model Detection**: Resolved `moonshine.dll` / `onnxruntime.dll` detection inside `%LOCALAPPDATA%\\Murmur\\Murmur\\data`, pinned Windows DLL resolution to the runtime folder, validated all 8 Moonshine streaming files consistently, and prevented working-directory overrides in installed mode.\n- **Single-Instance & Zero `Service offline` Races**: Added Win32 daemon and UI single-instance locks with shutdown coordination so reopening Murmur right after quitting cleanly restarts the background service, and opening the Dashboard automatically starts the service if needed.\n- **Background-First Launch & Tray Clicks**: Starting Murmur cold runs the background service with a brief `\"Murmur ready\"` floating bar notice (or Onboarding if incomplete); relaunching while running or left/double-clicking the tray icon opens or focuses the existing Dashboard window; quitting from the tray or pill cleanly exits both the daemon and any open Dashboard window.\n",
+  "changelog": "Persistent rotating logs & crash diagnostics, strict SHA-256 checks for staged updates and Moonshine models, non-blocking AI refinement so the floating bar & tray stay responsive, SQLite lock timeout hardening, and full LocalApp Data cleanup on --uninstall --purge-data.",
   "assets": {
     "exe": {
-      "fileName": "Murmur-v0.1.1-win64.exe",
-      "downloadUrl": "https://github.com/SubhamCrid/murmur/releases/download/windows-v0.1.1/Murmur-v0.1.1-win64.exe",
-      "sizeBytes": 9637376,
-      "sha256": "f9a6bb1672386a9b3879772c530a63e4c2b5bbdbb644a1a2045ef91acd5e6ffd"
+      "fileName": "Murmur-v0.1.2-win64.exe",
+      "downloadUrl": "https://github.com/SubhamCrid/murmur/releases/download/windows-v0.1.2/Murmur-v0.1.2-win64.exe",
+      "sizeBytes": 9744896,
+      "sha256": "d9a9cbb8b081b8e55e8387b1a3aa23eaeb6ee43cfa24ea034f06e8c802641e71"
     },
     "zip": {
-      "fileName": "Murmur-v0.1.1-win64.zip",
-      "downloadUrl": "https://github.com/SubhamCrid/murmur/releases/download/windows-v0.1.1/Murmur-v0.1.1-win64.zip",
-      "sizeBytes": 4693836,
-      "sha256": "2290d0877b9b89ddbbed8b7e04c377057cb5467148f32d1afad86a42566ad314"
+      "fileName": "Murmur-v0.1.2-win64.zip",
+      "downloadUrl": "https://github.com/SubhamCrid/murmur/releases/download/windows-v0.1.2/Murmur-v0.1.2-win64.zip",
+      "sizeBytes": 4735834,
+      "sha256": "a20fb91d5fa34584bc575275ab0f7747b66fc269902d316a0ac6bf41b3061034"
     },
     "setup": {
-      "fileName": "Murmur-Setup-v0.1.1.exe",
-      "downloadUrl": "https://github.com/SubhamCrid/murmur/releases/download/windows-v0.1.1/Murmur-Setup-v0.1.1.exe",
-      "sizeBytes": 15453696,
-      "sha256": "efc2d6607d82bd7dca1f57b88ea1f027b586d64cc28d26f04490401a89dc9b80"
+      "fileName": "Murmur-Setup-v0.1.2.exe",
+      "downloadUrl": "https://github.com/SubhamCrid/murmur/releases/download/windows-v0.1.2/Murmur-Setup-v0.1.2.exe",
+      "sizeBytes": 15579136,
+      "sha256": "d24ee471b37dbe9922a16111e063a8f4ae56c0b4a9c222aac0dca513166efff4"
     }
   },
-  "signature": "1b5e9a95086f202a9df0386cbdd1a358a6976eee8e762940883c08ad2c15c9749aa9d82a6ef04097c58bb940a9b66c94544bfac432a6715ca8af4a7460290e0f"
+  "signature": "dd42828c96e92202cff920dd5622bfafbd612875fa2942db1ea640f22b1b4d66f141105899b0ad1135fc2157b755390bc0e17e02020f26edd3ca539f11b18f00"
 }
