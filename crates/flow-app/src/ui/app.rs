@@ -2030,10 +2030,15 @@ impl MurmurHub {
 
                 ui.add_space(12.0);
                 card(ui, p, |ui| {
+                    let startup_desc = if self.settings.hide_tray_icon {
+                        "Starts the background service silently in the background"
+                    } else {
+                        "Starts the background service silently in the system tray"
+                    };
                     setting_row(
                         ui,
                         "Launch at Windows sign-in",
-                        "Starts the background service silently in the system tray",
+                        startup_desc,
                         p,
                         |ui| {
                             if toggle_switch(ui, &mut self.settings.launch_at_startup, p).changed() {
@@ -2041,6 +2046,41 @@ impl MurmurHub {
                             }
                         },
                     );
+                    divider(ui, p);
+                    setting_row(
+                        ui,
+                        "Hide from system tray",
+                        "Runs quietly with no tray icon. Reopen Murmur anytime from the Start Menu or Desktop shortcut.",
+                        p,
+                        |ui| {
+                            if toggle_switch(ui, &mut self.settings.hide_tray_icon, p).changed() {
+                                self.save_settings(ctx);
+                            }
+                        },
+                    );
+                    divider(ui, p);
+                    let (svc_desc, show_quit) = if self.daemon_connected {
+                        (
+                            "Running — quit to stop global hotkeys and background capture",
+                            true,
+                        )
+                    } else if self.is_starting_daemon() {
+                        ("Starting background service...", false)
+                    } else {
+                        ("Offline — global hotkey dictation is inactive", false)
+                    };
+                    setting_row(ui, "Background service", svc_desc, p, |ui| {
+                        if show_quit {
+                            if subtle_button(ui, "Quit Murmur", p, true).clicked() {
+                                let _ = self.ipc_call(IpcRequest::Shutdown);
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        } else if !self.is_starting_daemon()
+                            && secondary_button(ui, "Start Service", p).clicked()
+                        {
+                            self.start_daemon_process();
+                        }
+                    });
                 });
 
                 ui.add_space(12.0);
@@ -2102,7 +2142,7 @@ impl MurmurHub {
                     setting_row(
                         ui,
                         "Screen edge position",
-                        "You can also drag the bar to snap it to any edge",
+                        "Choose which screen edge the Floating Bar anchors to",
                         p,
                         |ui| {
                             let mut edge = self.settings.bar_dock_edge;
@@ -2136,22 +2176,6 @@ impl MurmurHub {
                             }
                         },
                     );
-
-                    if let Some(secs) = self.status.bar_snoozed_secs {
-                        divider(ui, p);
-                        setting_row(
-                            ui,
-                            "Docked bar snoozed",
-                            &format!("Hidden for another {} min", (secs / 60).max(1)),
-                            p,
-                            |ui| {
-                                if secondary_button(ui, "Resume now", p).clicked() {
-                                    let _ = self.ipc_call(IpcRequest::ClearBarSnooze);
-                                    self.status.bar_snoozed_secs = None;
-                                }
-                            },
-                        );
-                    }
                 });
             }
 
@@ -2666,9 +2690,6 @@ impl MurmurHub {
                 (format!("Tap {hk}"), "Hands-free Toggle: tap once to start, tap again to stop"),
                 (format!("Hold/Tap {cmd_hk}"), "Command Mode: transform highlighted text (or generate at cursor)"),
                 ("Esc (while listening)".into(), "Cancel dictation cleanly and restore audio"),
-                ("Click × or ✓ on Bar".into(), "Cancel or confirm active dictation directly"),
-                ("Drag Floating Bar".into(), "Drag to Bottom, Top, Left, or Right screen edge"),
-                ("Right-click Bar".into(), "Snooze for 1 hour, switch dock mode, pause, or quit"),
                 ("\"scratch that\" / \"wait no ...\"".into(), "Resolve spoken self-corrections before pasting"),
                 ("\"new line\" / \"bullet point\"".into(), "Insert formatting directly while speaking"),
                 ("\"insert <cue>\"".into(), "Expand a saved snippet directly into the active field"),
@@ -2706,7 +2727,12 @@ impl MurmurHub {
                 (
                     "Background service",
                     if self.daemon_connected {
-                        format!("Running ({})", self.status.state_label)
+                        let tray_note = if self.status.tray_hidden {
+                            " · Tray hidden"
+                        } else {
+                            ""
+                        };
+                        format!("Running ({}{tray_note})", self.status.state_label)
                     } else {
                         "Offline".into()
                     },

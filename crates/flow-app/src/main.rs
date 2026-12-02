@@ -48,6 +48,8 @@ fn main() {
                 | "-V"
                 | "--status"
                 | "--quit"
+                | "--show-tray"
+                | "--hide-tray"
                 | "--check-update"
                 | "--update"
                 | "--uninstall"
@@ -137,7 +139,7 @@ fn handle_cli_command(args: &[String]) -> bool {
             flow_core::current_version()
         );
         println!(
-            "Usage: murmur.exe [--background | --ui | --status | --quit | --version | --check-update | --update | --install-preset <full|speech|tiny|none> | --uninstall]"
+            "Usage: murmur.exe [--background | --ui | --status | --quit | --show-tray | --hide-tray | --version | --check-update | --update | --install-preset <full|speech|tiny|none> | --uninstall]"
         );
         return true;
     }
@@ -156,11 +158,12 @@ fn handle_cli_command(args: &[String]) -> bool {
         match flow_core::pipe_win::send_ipc_request(&flow_core::IpcRequest::GetStatus) {
             Ok(flow_core::IpcResponse::Status(s)) => {
                 println!(
-                    "Murmur v{} Daemon: {} | STT: {} | AI: {} | RAM: {:.1} MB (Daemon {:.1} + STT {:.1} + AI {:.1})",
+                    "Murmur v{} Daemon: {} | STT: {} | AI: {} | Tray: {} | RAM: {:.1} MB (Daemon {:.1} + STT {:.1} + AI {:.1})",
                     s.app_version,
                     s.state_label,
                     if s.worker_running { "warm" } else { "unloaded" },
                     if s.llm_worker_running { "warm" } else { "unloaded" },
+                    if s.tray_hidden { "hidden" } else { "visible" },
                     s.daemon_rss_mb + s.worker_rss_mb + s.llm_rss_mb,
                     s.daemon_rss_mb,
                     s.worker_rss_mb,
@@ -171,6 +174,19 @@ fn handle_cli_command(args: &[String]) -> bool {
                 }
             }
             _ => println!("Murmur daemon is not running."),
+        }
+        return true;
+    }
+
+    if let Some(flag) = args
+        .iter()
+        .rev()
+        .find(|a| *a == "--show-tray" || *a == "--hide-tray")
+    {
+        let hide = flag == "--hide-tray";
+        if let Err(e) = set_tray_hidden_cli(hide) {
+            eprintln!("Failed to update tray visibility: {e}");
+            std::process::exit(1);
         }
         return true;
     }
@@ -338,6 +354,32 @@ fn run_cli_update() {
         std::process::exit(1);
     }
     println!("Update scheduled. Murmur v{} is ready.", manifest.version);
+}
+
+fn set_tray_hidden_cli(hide: bool) -> Result<(), String> {
+    let verb = if hide { "hidden" } else { "shown" };
+    if let Ok(flow_core::IpcResponse::Settings(mut settings)) =
+        flow_core::pipe_win::send_ipc_request(&flow_core::IpcRequest::GetSettings)
+    {
+        settings.hide_tray_icon = hide;
+        match flow_core::pipe_win::send_ipc_request(&flow_core::IpcRequest::SaveSettings(settings)) {
+            Ok(flow_core::IpcResponse::Ok) => {
+                println!("Murmur system tray icon {verb}.");
+                return Ok(());
+            }
+            Ok(flow_core::IpcResponse::Err(e)) => return Err(e),
+            Ok(_) => return Err("unexpected IPC response".into()),
+            Err(e) => return Err(e),
+        }
+    }
+
+    let db = flow_core::Storage::open(&flow_core::Storage::default_db_path())
+        .map_err(|e| e.to_string())?;
+    let mut settings = db.load_settings().map_err(|e| e.to_string())?;
+    settings.hide_tray_icon = hide;
+    db.save_settings(&settings).map_err(|e| e.to_string())?;
+    println!("Murmur system tray icon {verb} (will apply on next launch).");
+    Ok(())
 }
 
 fn run_uninstall(args: &[String], purge_data: bool) -> Result<(), String> {

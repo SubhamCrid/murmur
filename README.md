@@ -20,7 +20,7 @@ I'm building this to keep dictation completely on-device and as light on RAM and
 
 - **Dictation (`Right Alt` by default):** Hold for push-to-talk, or tap once to toggle hands-free (`Esc` cancels).
 - **Command Mode (`Right Alt + Space` by default):** Hold/tap with text highlighted to rewrite it in-place, or with nothing selected to write from a voice prompt.
-- **Floating Bar & Tray:** Drag the pill to snap to any screen edge, right-click for quick toggles, or open the dashboard from the tray.
+- **Floating Bar & Tray:** Click-through visual Floating Bar (docked or only while dictating), plus a system tray icon (toggleable off in **Settings → General**) for quick mode, memory, pause, update, and dashboard access.
 
 All shortcuts, trigger modes, and per-app rules are configurable in **Settings**.
 
@@ -47,7 +47,9 @@ cargo build --release
 ```powershell
 .\target\release\murmur.exe                # Start background service
 .\target\release\murmur.exe --ui           # Open dashboard & settings
-.\target\release\murmur.exe --status       # Print daemon/worker state and RSS
+.\target\release\murmur.exe --status       # Print daemon/worker/tray state and RSS
+.\target\release\murmur.exe --show-tray    # Show the system tray icon
+.\target\release\murmur.exe --hide-tray    # Hide the system tray icon
 .\target\release\murmur.exe --version      # Print version and build metadata
 .\target\release\murmur.exe --check-update # Check Ed25519-signed release manifest
 .\target\release\murmur.exe --update       # Download & apply update atomically

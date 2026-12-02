@@ -7,7 +7,9 @@
 | `murmur.exe` | Starts the background daemon + brief ready notice (or Onboarding on first run; focuses/opens Dashboard if already running). Applies any staged update first. |
 | `murmur.exe --background` | Starts or keeps the background daemon only (used at Windows sign-in; never opens the Dashboard window). |
 | `murmur.exe --ui` | Opens or focuses the single Dashboard & Settings window (auto-starts the background daemon if offline). |
-| `murmur.exe --status` | Prints daemon state, STT/AI worker state, memory usage (MB), and any staged update. |
+| `murmur.exe --status` | Prints daemon state, STT/AI worker state, tray visibility, memory usage (MB), and any staged update. |
+| `murmur.exe --show-tray` | Shows the system tray icon (live via IPC if running, or saved for next launch). |
+| `murmur.exe --hide-tray` | Hides the system tray icon (live via IPC if running, or saved for next launch). |
 | `murmur.exe --version` / `-V` | Prints version, short git SHA, and build date. |
 | `murmur.exe --check-update` | Checks the Ed25519-signed `windows/latest.json` manifest for a newer release. |
 | `murmur.exe --update` | Downloads, verifies, and applies an available update atomically. |

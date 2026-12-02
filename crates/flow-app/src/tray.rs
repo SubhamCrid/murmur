@@ -53,6 +53,7 @@ impl TrayController {
         bar_visibility: BarVisibility,
         paused: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        drain_tray_channels();
         let menu = Menu::new();
         let open_item = MenuItem::new("Open Murmur", true, None);
         let open_id = open_item.id().clone();
@@ -205,6 +206,9 @@ impl TrayController {
     pub fn poll_actions(&self) -> Vec<TrayAction> {
         let mut actions = Vec::new();
         while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+            if ev.id() != self.tray.id() {
+                continue;
+            }
             match ev {
                 TrayIconEvent::Click {
                     button: MouseButton::Left,
@@ -251,6 +255,11 @@ impl TrayController {
         }
         actions
     }
+}
+
+fn drain_tray_channels() {
+    while TrayIconEvent::receiver().try_recv().is_ok() {}
+    while MenuEvent::receiver().try_recv().is_ok() {}
 }
 
 fn build_tray_icon(state: TrayVisualState) -> Icon {

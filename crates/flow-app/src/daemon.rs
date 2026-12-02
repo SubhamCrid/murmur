@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
 };
 
-use crate::pill::{FloatingPill, PillAction, PillMode};
+use crate::pill::{FloatingPill, PillMode};
 use crate::tray::{TrayAction, TrayController, TrayVisualState};
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -89,7 +89,6 @@ struct SharedDaemonState {
     llm_worker_pid: Option<u32>,
     worker_ctrl: WorkerControl,
     settings_dirty: bool,
-    bar_snoozed_until: Option<Instant>,
     quit_requested: bool,
     hotkey_error: Option<String>,
     update_runtime: Arc<Mutex<UpdateRuntime>>,
@@ -183,7 +182,6 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
         llm_worker_pid: None,
         worker_ctrl: WorkerControl::None,
         settings_dirty: false,
-        bar_snoozed_until: None,
         quit_requested: false,
         hotkey_error,
         update_runtime: Arc::clone(&update_runtime),
@@ -195,18 +193,14 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
         .spawn(move || {
             serve_ipc_forever(move |req| handle_ipc(&ipc_shared, req));
         })?;
-    let mut tray = match TrayController::new(
-        settings.mode,
-        settings.ram_policy,
-        settings.bar_visibility,
+    let mut tray = None;
+    sync_tray_controller(
+        &mut tray,
+        &settings,
         false,
-    ) {
-        Ok(t) => Some(t),
-        Err(e) => {
-            tracing::warn!(?e, "tray icon unavailable");
-            None
-        }
-    };
+        TrayVisualState::Idle,
+        &update_runtime,
+    );
     let mut pill = FloatingPill::new(settings.exclude_bar_from_capture)
         .map_err(|e| format!("pill init failed: {e}"))?;
 
@@ -242,7 +236,7 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
         && !speech_ready;
 
     if !background_only && needs_onboarding {
-        render_idle_pill(&mut pill, &settings, None);
+        render_idle_pill(&mut pill, &settings);
         launch_ui_process();
     } else if !background_only {
         let ready_hint = format!(
@@ -252,20 +246,14 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
         pill.render(PillMode::Notice, &[0.0; 12], &ready_hint, settings.bar_dock_edge);
         notice_until = Some(Instant::now() + Duration::from_secs(3));
     } else {
-        render_idle_pill(&mut pill, &settings, None);
+        render_idle_pill(&mut pill, &settings);
     }
 
     loop {
         pump_win32_messages();
 
-        let (quit, paused, snoozed_until, settings_snap, worker_ctrl, paused_dirty, settings_dirty) = {
+        let (quit, paused, settings_snap, worker_ctrl, paused_dirty, settings_dirty) = {
             let mut st = lock_unpoisoned(&shared);
-            if st
-                .bar_snoozed_until
-                .is_some_and(|until| Instant::now() >= until)
-            {
-                st.bar_snoozed_until = None;
-            }
             let sd = st.settings_dirty;
             st.settings_dirty = false;
             let pd = st.paused_dirty;
@@ -275,7 +263,6 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
             (
                 st.quit_requested,
                 st.paused,
-                st.bar_snoozed_until,
                 st.settings.clone(),
                 wc,
                 pd,
@@ -329,21 +316,19 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
                     Some(settings_snap.command_hotkey.clone()),
                 );
             }
-            if let Some(t) = &tray {
-                t.sync_checks(
-                    settings_snap.mode,
-                    settings_snap.ram_policy,
-                    settings_snap.bar_visibility,
-                    paused,
-                );
-            }
+            let visual = current_tray_visual_state(
+                paused,
+                active_capture.is_some(),
+                active_finish.is_some(),
+            );
+            sync_tray_controller(&mut tray, &settings_snap, paused, visual, &update_runtime);
             pill.set_capture_exclusion(settings_snap.exclude_bar_from_capture);
             sync_windows_startup(settings_snap.launch_at_startup);
             if let Some(mgr) = worker_mgr.as_mut() {
                 let _ = mgr.warmup_if_needed(&settings_snap);
             }
             if active_capture.is_none() && notice_until.is_none() {
-                render_idle_pill(&mut pill, &settings_snap, snoozed_until);
+                render_idle_pill(&mut pill, &settings_snap);
             }
         }
 
@@ -357,7 +342,7 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
                 if let Some(mgr) = worker_mgr.as_mut() {
                     let _ = mgr.call(&WorkerRequest::Reset);
                 }
-                render_idle_pill(&mut pill, &settings_snap, snoozed_until);
+                render_idle_pill(&mut pill, &settings_snap);
             }
             if let Some(t) = &tray {
                 t.sync_checks(
@@ -438,7 +423,6 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
                 TrayAction::SetBarVisibility(vis) => {
                     let mut st = lock_unpoisoned(&shared);
                     st.settings.bar_visibility = vis;
-                    st.bar_snoozed_until = None;
                     let _ = st.storage.save_settings(&st.settings);
                     st.settings_dirty = true;
                 }
@@ -510,94 +494,7 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
             }
         }
 
-        pill.sync_menu_state(
-            settings_snap.bar_dock_edge,
-            settings_snap.bar_visibility,
-            paused,
-            active_capture.is_some(),
-        );
-
-        let mut pending_events: Vec<HotkeyEvent> = hk_rx.try_iter().collect();
-        for p_act in pill.poll_actions() {
-            match p_act {
-                PillAction::ToggleDictation if !paused => {
-                    if active_capture.is_some() {
-                        if let Some(hm) = &hotkey_mgr {
-                            hm.set_dictating(false, false);
-                        }
-                        pending_events.push(HotkeyEvent::StopDictation);
-                    } else if active_finish.is_some() {
-                        if let Some(hm) = &hotkey_mgr {
-                            hm.set_dictating(false, false);
-                        }
-                        pill.render(
-                            PillMode::Notice,
-                            &[0.0; 12],
-                            "Finishing previous dictation...",
-                            settings_snap.bar_dock_edge,
-                        );
-                        notice_until = Some(Instant::now() + Duration::from_millis(1500));
-                    } else {
-                        if let Some(hm) = &hotkey_mgr {
-                            hm.set_dictating(true, true);
-                        }
-                        pending_events.push(HotkeyEvent::StartDictation);
-                    }
-                }
-                PillAction::CancelDictation => {
-                    if let Some(hm) = &hotkey_mgr {
-                        hm.set_dictating(false, false);
-                    }
-                    pending_events.push(HotkeyEvent::CancelDictation);
-                }
-                PillAction::ConfirmDictation => {
-                    if let Some(hm) = &hotkey_mgr {
-                        hm.set_dictating(false, false);
-                    }
-                    pending_events.push(HotkeyEvent::StopDictation);
-                }
-                PillAction::DraggedToEdge(edge) => {
-                    let mut st = lock_unpoisoned(&shared);
-                    st.settings.bar_dock_edge = edge;
-                    let _ = st.storage.save_settings(&st.settings);
-                    st.settings_dirty = true;
-                }
-                PillAction::OpenHub => launch_ui_process(),
-                PillAction::SnoozeOneHour => {
-                    let mut st = lock_unpoisoned(&shared);
-                    st.bar_snoozed_until = Some(Instant::now() + Duration::from_secs(3600));
-                    if active_capture.is_none() && active_finish.is_none() {
-                        pill.hide();
-                    }
-                }
-                PillAction::SetVisibility(vis) => {
-                    let mut st = lock_unpoisoned(&shared);
-                    st.settings.bar_visibility = vis;
-                    st.bar_snoozed_until = None;
-                    let _ = st.storage.save_settings(&st.settings);
-                    st.settings_dirty = true;
-                }
-                PillAction::TogglePause => {
-                    let mut st = lock_unpoisoned(&shared);
-                    st.paused = !st.paused;
-                    st.paused_dirty = true;
-                }
-                PillAction::Quit => {
-                    let staged = find_ready_staged_update_or_snapshot(&update_runtime);
-                    shutdown_daemon(
-                        &mut ducker,
-                        &mut active_finish,
-                        &mut worker_mgr,
-                        &mut llm_mgr,
-                        staged.map(|(s, v, sha)| (s, v, sha, RelaunchMode::None)),
-                    );
-                    return Ok(());
-                }
-                PillAction::ToggleDictation => {}
-            }
-        }
-
-        for ev in pending_events {
+        for ev in hk_rx.try_iter() {
             match ev {
                 HotkeyEvent::StartDictation | HotkeyEvent::StartCommand if paused => {
                     if let Some(hm) = &hotkey_mgr {
@@ -777,7 +674,7 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
                             let st = lock_unpoisoned(&shared);
                             st.settings.clone()
                         };
-                        render_idle_pill(&mut pill, &settings_snap, lock_unpoisoned(&shared).bar_snoozed_until);
+                        render_idle_pill(&mut pill, &settings_snap);
                         if let Some(t) = &tray {
                             t.set_visual_state(TrayVisualState::Idle);
                         }
@@ -890,14 +787,14 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
                 last_injection = res.last_injection;
                 active_finish = None;
 
-                let (settings_snap, snooze, is_paused) = {
+                let (settings_snap, is_paused) = {
                     let st = lock_unpoisoned(&shared);
-                    (st.settings.clone(), st.bar_snoozed_until, st.paused)
+                    (st.settings.clone(), st.paused)
                 };
 
                 match res.outcome {
                     Ok(None) | Ok(Some(_)) => {
-                        render_idle_pill(&mut pill, &settings_snap, snooze);
+                        render_idle_pill(&mut pill, &settings_snap);
                     }
                     Err(e) => {
                         pill.render(
@@ -1019,11 +916,11 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
             if let Some(until) = notice_until
                 && Instant::now() >= until
             {
-                let (settings_snap, snooze) = {
+                let settings_snap = {
                     let st = lock_unpoisoned(&shared);
-                    (st.settings.clone(), st.bar_snoozed_until)
+                    st.settings.clone()
                 };
-                render_idle_pill(&mut pill, &settings_snap, snooze);
+                render_idle_pill(&mut pill, &settings_snap);
                 notice_until = None;
             }
             if last_idle_tick.elapsed() >= Duration::from_secs(5) {
@@ -1053,16 +950,65 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
     }
 }
 
-fn render_idle_pill(
-    pill: &mut FloatingPill,
-    settings: &AppSettings,
-    snoozed_until: Option<Instant>,
-) {
-    let snoozed = snoozed_until.is_some_and(|u| Instant::now() < u);
-    if settings.bar_visibility == BarVisibility::AlwaysDock && !snoozed {
+fn render_idle_pill(pill: &mut FloatingPill, settings: &AppSettings) {
+    if settings.bar_visibility == BarVisibility::AlwaysDock {
         pill.render(PillMode::IdleDock, &[0.0; 12], "", settings.bar_dock_edge);
     } else {
         pill.hide();
+    }
+}
+
+fn current_tray_visual_state(paused: bool, dictating: bool, refining: bool) -> TrayVisualState {
+    if paused {
+        TrayVisualState::Paused
+    } else if refining {
+        TrayVisualState::Refining
+    } else if dictating {
+        TrayVisualState::Listening
+    } else {
+        TrayVisualState::Idle
+    }
+}
+
+fn sync_tray_controller(
+    tray: &mut Option<TrayController>,
+    settings: &AppSettings,
+    paused: bool,
+    visual_state: TrayVisualState,
+    update_runtime: &Arc<Mutex<UpdateRuntime>>,
+) {
+    if settings.hide_tray_icon {
+        *tray = None;
+        return;
+    }
+    if let Some(t) = tray.as_ref() {
+        t.sync_checks(
+            settings.mode,
+            settings.ram_policy,
+            settings.bar_visibility,
+            paused,
+        );
+        return;
+    }
+    match TrayController::new(
+        settings.mode,
+        settings.ram_policy,
+        settings.bar_visibility,
+        paused,
+    ) {
+        Ok(mut t) => {
+            t.set_visual_state(visual_state);
+            let rt = lock_unpoisoned(update_runtime);
+            t.sync_update_state(
+                rt.snapshot.status,
+                rt.snapshot.available_version.as_deref(),
+                rt.snapshot.is_critical,
+            );
+            *tray = Some(t);
+        }
+        Err(e) => {
+            tracing::warn!(?e, "tray icon unavailable");
+        }
     }
 }
 
@@ -1440,10 +1386,6 @@ fn handle_ipc(shared: &Arc<Mutex<SharedDaemonState>>, req: IpcRequest) -> IpcRes
             let daemon_rss_mb = process_rss_mb(std::process::id());
             let worker_rss_mb = st.worker_pid.map(process_rss_mb).unwrap_or(0.0);
             let llm_rss_mb = st.llm_worker_pid.map(process_rss_mb).unwrap_or(0.0);
-            let snoozed_secs = st
-                .bar_snoozed_until
-                .and_then(|u| u.checked_duration_since(Instant::now()))
-                .map(|d| d.as_secs());
             let active_model_ready = is_valid_model_dir(&st.settings.resolve_moonshine_model_dir());
             let active_llm_ready = st.settings.active_ready_llm().is_some();
             let update_ready_version = {
@@ -1465,7 +1407,7 @@ fn handle_ipc(shared: &Arc<Mutex<SharedDaemonState>>, req: IpcRequest) -> IpcRes
                 weekly_words: stats.weekly_words,
                 avg_wpm: stats.avg_wpm,
                 avg_total_ms: stats.avg_total_ms,
-                bar_snoozed_secs: snoozed_secs,
+                tray_hidden: st.settings.hide_tray_icon,
                 active_model_ready,
                 active_llm_ready,
                 app_version: current_version().to_string(),
@@ -1486,11 +1428,6 @@ fn handle_ipc(shared: &Arc<Mutex<SharedDaemonState>>, req: IpcRequest) -> IpcRes
         IpcRequest::SetPaused(p) => {
             st.paused = p;
             st.paused_dirty = true;
-            IpcResponse::Ok
-        }
-        IpcRequest::ClearBarSnooze => {
-            st.bar_snoozed_until = None;
-            st.settings_dirty = true;
             IpcResponse::Ok
         }
         IpcRequest::WarmWorker => {
@@ -1912,5 +1849,30 @@ fn sync_windows_startup(enabled: bool) {
             .output();
     } else {
         let _ = cmd.args(["delete", key, "/v", "Murmur", "/f"]).output();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_visual_state_prioritizes_paused_then_refining_then_listening() {
+        assert_eq!(
+            current_tray_visual_state(true, true, true),
+            TrayVisualState::Paused
+        );
+        assert_eq!(
+            current_tray_visual_state(false, true, true),
+            TrayVisualState::Refining
+        );
+        assert_eq!(
+            current_tray_visual_state(false, true, false),
+            TrayVisualState::Listening
+        );
+        assert_eq!(
+            current_tray_visual_state(false, false, false),
+            TrayVisualState::Idle
+        );
     }
 }

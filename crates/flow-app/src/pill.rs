@@ -1,13 +1,12 @@
-use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
-use flow_core::{BarDockEdge, BarVisibility};
-use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use flow_core::BarDockEdge;
+use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
@@ -20,23 +19,15 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
     SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TRACKMOUSEEVENT, TME_LEAVE, TrackMouseEvent,
-};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetCursorPos, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW, MA_NOACTIVATE,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, RegisterClassW, SPI_GETWORKAREA, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetForegroundWindow,
-    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu, ULW_ALPHA, UpdateLayeredWindow,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ENDSESSION, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HWND_TOPMOST, MA_NOACTIVATE,
+    RegisterClassW, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ENDSESSION,
+    WM_MOUSEACTIVATE, WM_QUERYENDSESSION, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::PCWSTR;
-
-const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
 const CANVAS_W_DIP: f32 = 420.0;
 const CANVAS_H_DIP: f32 = 66.0;
@@ -53,60 +44,7 @@ pub enum PillMode {
     Notice,
 }
 
-#[derive(Debug, Clone)]
-pub enum PillAction {
-    ToggleDictation,
-    CancelDictation,
-    ConfirmDictation,
-    DraggedToEdge(BarDockEdge),
-    OpenHub,
-    SnoozeOneHour,
-    SetVisibility(BarVisibility),
-    TogglePause,
-    Quit,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct HitRect {
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-}
-
-impl HitRect {
-    fn contains(self, x: f32, y: f32) -> bool {
-        x >= self.x0 && x <= self.x1 && y >= self.y0 && y <= self.y1
-    }
-}
-
-#[derive(Default)]
-struct SharedInteraction {
-    actions: VecDeque<PillAction>,
-    cancel_rect: HitRect,
-    confirm_rect: HitRect,
-    body_rect: HitRect,
-    hover_x: f32,
-    hover_y: f32,
-    hovered: bool,
-    tracking_leave: bool,
-    dragging: bool,
-    moved_during_drag: bool,
-    drag_start_screen: POINT,
-    win_start_origin: POINT,
-    dock_edge: BarDockEdge,
-    visibility: BarVisibility,
-    paused: bool,
-    dictating: bool,
-    context_menu_open: bool,
-    os_shutdown_requested: bool,
-}
-
-static INTERACTION: Mutex<Option<SharedInteraction>> = Mutex::new(None);
-
-fn lock_interaction() -> std::sync::MutexGuard<'static, Option<SharedInteraction>> {
-    INTERACTION.lock().unwrap_or_else(|e| e.into_inner())
-}
+static OS_SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 pub struct FloatingPill {
     hwnd: HWND,
@@ -124,7 +62,7 @@ impl FloatingPill {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
-        *lock_interaction() = Some(SharedInteraction::default());
+        OS_SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
 
         let font = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf")
             .ok()
@@ -151,7 +89,11 @@ impl FloatingPill {
             let (x, y) = compute_dock_pos(work, pw, ph, BarDockEdge::Bottom, scale);
 
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_TOPMOST
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TOOLWINDOW,
                 PCWSTR(class_name.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
@@ -166,7 +108,7 @@ impl FloatingPill {
             )
             .map_err(|e| e.to_string())?;
 
-            let pill = Self {
+            let mut pill = Self {
                 hwnd,
                 visible: false,
                 excluded_from_capture: false,
@@ -176,7 +118,6 @@ impl FloatingPill {
                 last_dpi: dpi,
                 last_monitor_rect: work,
             };
-            let mut pill = pill;
             pill.set_capture_exclusion(exclude_from_capture);
             Ok(pill)
         }
@@ -197,28 +138,8 @@ impl FloatingPill {
         }
     }
 
-    pub fn sync_menu_state(&self, edge: BarDockEdge, vis: BarVisibility, paused: bool, dictating: bool) {
-        if let Some(st) = lock_interaction().as_mut() {
-            st.dock_edge = edge;
-            st.visibility = vis;
-            st.paused = paused;
-            st.dictating = dictating;
-        }
-    }
-
-    pub fn poll_actions(&self) -> Vec<PillAction> {
-        let mut out = Vec::new();
-        if let Some(st) = lock_interaction().as_mut() {
-            while let Some(a) = st.actions.pop_front() {
-                out.push(a);
-            }
-        }
-        out
-    }
-
     pub fn poll_os_shutdown(&self) -> bool {
-        let guard = lock_interaction();
-        guard.as_ref().is_some_and(|st| st.os_shutdown_requested)
+        OS_SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
     }
 
     pub fn hide(&mut self) {
@@ -248,18 +169,9 @@ impl FloatingPill {
             *out_b = *out_b * (1.0 - alpha) + target * alpha;
         }
 
-        let (hovered, hover_x, hover_y, is_dragging) = {
-            let st_guard = lock_interaction();
-            if let Some(st) = st_guard.as_ref() {
-                (st.hovered, st.hover_x, st.hover_y, st.dragging)
-            } else {
-                (false, 0.0, 0.0, false)
-            }
-        };
-
         let mut pixmap = Pixmap::new(pw as u32, ph as u32).unwrap();
         let elapsed = self.started_at.elapsed().as_secs_f32();
-        let layout = draw_capsule(
+        let text_draw = draw_capsule(
             &mut pixmap,
             self.font.as_ref(),
             scale,
@@ -268,23 +180,14 @@ impl FloatingPill {
             text,
             edge,
             elapsed,
-            hovered,
-            hover_x,
-            hover_y,
         );
-
-        if let Some(st) = lock_interaction().as_mut() {
-            st.cancel_rect = layout.cancel_rect;
-            st.confirm_rect = layout.confirm_rect;
-            st.body_rect = layout.body_rect;
-        }
 
         let mut bgra = pixmap.take();
         for px in bgra.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
         }
 
-        if let Some(txt) = layout.text_draw
+        if let Some(txt) = text_draw
             && let Some(font) = &self.font
         {
             draw_crisp_text(
@@ -304,7 +207,7 @@ impl FloatingPill {
             let monitor_changed = work.left != self.last_monitor_rect.left
                 || work.top != self.last_monitor_rect.top
                 || dpi != self.last_dpi;
-            if (!self.visible || monitor_changed) && !is_dragging {
+            if !self.visible || monitor_changed {
                 self.last_dpi = dpi;
                 self.last_monitor_rect = work;
                 let (x, y) = compute_dock_pos(work, pw, ph, edge, scale);
@@ -344,13 +247,6 @@ struct TextDrawSpec {
     color: [u8; 3],
 }
 
-struct CapsuleLayout {
-    cancel_rect: HitRect,
-    confirm_rect: HitRect,
-    body_rect: HitRect,
-    text_draw: Option<TextDrawSpec>,
-}
-
 #[allow(clippy::too_many_arguments)]
 fn draw_capsule(
     pixmap: &mut Pixmap,
@@ -361,40 +257,33 @@ fn draw_capsule(
     text: &str,
     edge: BarDockEdge,
     elapsed: f32,
-    hovered: bool,
-    hover_x: f32,
-    hover_y: f32,
-) -> CapsuleLayout {
+) -> Option<TextDrawSpec> {
     let cw = pixmap.width() as f32;
     let ch = pixmap.height() as f32;
 
     if mode == PillMode::IdleDock {
-        let (w_dip, h_dip) = if hovered { (60.0, 15.0) } else { (50.0, 11.0) };
-        let w = w_dip * scale;
-        let h = h_dip * scale;
+        let w = 50.0 * scale;
+        let h = 11.0 * scale;
         let x = (cw - w) * 0.5;
         let y = match edge {
             BarDockEdge::Top => 6.0 * scale,
             _ => ch - h - 6.0 * scale,
         };
 
-        draw_shadow_and_capsule(pixmap, x, y, w, h, scale, hovered);
+        draw_shadow_and_capsule(pixmap, x, y, w, h, scale);
 
         let mut dot_paint = Paint::default();
-        dot_paint.set_color(Color::from_rgba8(228, 228, 231, if hovered { 225 } else { 130 }));
+        dot_paint.set_color(Color::from_rgba8(228, 228, 231, 130));
         dot_paint.anti_alias = true;
         let cx = x + w * 0.5;
         let cy = y + h * 0.5;
-        let spacing = if hovered { 6.5 } else { 5.2 } * scale;
+        let spacing = 5.2 * scale;
         for i in -2_i32..=2 {
             let dx = cx + (i as f32) * spacing;
-            let bh = match (i.abs(), hovered) {
-                (0, true) => 6.5,
-                (0, false) => 4.2,
-                (1, true) => 4.8,
-                (1, false) => 3.2,
-                (_, true) => 3.2,
-                (_, false) => 2.2,
+            let bh = match i.abs() {
+                0 => 4.2,
+                1 => 3.2,
+                _ => 2.2,
             } * scale;
             let bw = 2.0 * scale;
             if let Some(p) = rounded_rect_path(dx - bw * 0.5, cy - bh * 0.5, bw, bh, bw * 0.5) {
@@ -402,24 +291,12 @@ fn draw_capsule(
             }
         }
 
-        return CapsuleLayout {
-            cancel_rect: HitRect::default(),
-            confirm_rect: HitRect::default(),
-            body_rect: HitRect {
-                x0: x,
-                y0: y,
-                x1: x + w,
-                y1: y + h,
-            },
-            text_draw: None,
-        };
+        return None;
     }
 
     let trimmed = text.trim();
     if matches!(mode, PillMode::Listening | PillMode::CommandListening) {
         let is_command = mode == PillMode::CommandListening;
-        let wave_w_dip = 44.0;
-        let btn_area_dip = 62.0;
         let max_text_dip = 230.0;
         let display_preview = if is_command && trimmed.is_empty() {
             "Command..."
@@ -432,7 +309,7 @@ fn draw_capsule(
                 let px_size = 12.2 * scale;
                 let fitted = fit_tail_text(f, display_preview, px_size, max_text_dip * scale);
                 let measured_dip = measure_text_width(f, &fitted, px_size) / scale;
-                (Some(fitted), (measured_dip + 14.0).min(max_text_dip + 14.0))
+                (Some(fitted), measured_dip.min(max_text_dip))
             } else {
                 (None, 0.0)
             }
@@ -440,7 +317,14 @@ fn draw_capsule(
             (None, 0.0)
         };
 
-        let w_dip = (btn_area_dip + wave_w_dip + text_w_dip).clamp(118.0, 384.0);
+        let horiz_pad_dip = 14.0;
+        let wave_block_dip = 8.0 * 4.4 + 2.1;
+        let w_dip = if text_draw_str.is_some() {
+            (horiz_pad_dip + wave_block_dip + 10.0 + text_w_dip + horiz_pad_dip)
+                .clamp(108.0, 340.0)
+        } else {
+            76.0
+        };
         let h_dip = 32.0;
         let w = w_dip * scale;
         let h = h_dip * scale;
@@ -451,50 +335,12 @@ fn draw_capsule(
         };
         let cy = y + h * 0.5;
 
-        draw_shadow_and_capsule(pixmap, x, y, w, h, scale, hovered);
-
-        let btn_r = 10.0 * scale;
-        let cancel_cx = x + 16.0 * scale;
-        let confirm_cx = x + w - 16.0 * scale;
-
-        let cancel_rect = HitRect {
-            x0: cancel_cx - btn_r,
-            y0: cy - btn_r,
-            x1: cancel_cx + btn_r,
-            y1: cy + btn_r,
-        };
-        let confirm_rect = HitRect {
-            x0: confirm_cx - btn_r,
-            y0: cy - btn_r,
-            x1: confirm_cx + btn_r,
-            y1: cy + btn_r,
-        };
-
-        let cancel_hover = hovered && cancel_rect.contains(hover_x, hover_y);
-        let confirm_hover = hovered && confirm_rect.contains(hover_x, hover_y);
-
-        draw_circle_button(
-            pixmap,
-            cancel_cx,
-            cy,
-            btn_r,
-            if cancel_hover { 46 } else { 20 },
-        );
-        draw_cross_icon(pixmap, cancel_cx, cy, 3.3 * scale, scale, cancel_hover);
-
-        draw_circle_button(
-            pixmap,
-            confirm_cx,
-            cy,
-            btn_r,
-            if confirm_hover { 58 } else { 30 },
-        );
-        draw_check_icon(pixmap, confirm_cx, cy, scale, confirm_hover);
+        draw_shadow_and_capsule(pixmap, x, y, w, h, scale);
 
         let wave_start_x = if text_draw_str.is_some() {
-            x + 34.0 * scale
+            x + horiz_pad_dip * scale
         } else {
-            x + (w - 9.0 * 4.4 * scale) * 0.5 + 1.0 * scale
+            x + (w - wave_block_dip * scale) * 0.5
         };
 
         let mut bar_paint = Paint::default();
@@ -518,9 +364,9 @@ fn draw_capsule(
             }
         }
 
-        let text_draw = text_draw_str.map(|content| TextDrawSpec {
+        return text_draw_str.map(|content| TextDrawSpec {
             content,
-            x: wave_start_x + 9.0 * step + 6.0 * scale,
+            x: wave_start_x + (wave_block_dip + 10.0) * scale,
             y: cy,
             size_px: 12.2 * scale,
             color: if is_command {
@@ -529,18 +375,6 @@ fn draw_capsule(
                 [232, 232, 236]
             },
         });
-
-        return CapsuleLayout {
-            cancel_rect,
-            confirm_rect,
-            body_rect: HitRect {
-                x0: x,
-                y0: y,
-                x1: x + w,
-                y1: y + h,
-            },
-            text_draw,
-        };
     }
 
     if matches!(mode, PillMode::Refining | PillMode::RefiningAi) {
@@ -553,7 +387,7 @@ fn draw_capsule(
             _ => ch - h - 6.0 * scale,
         };
         let cy = y + h * 0.5;
-        draw_shadow_and_capsule(pixmap, x, y, w, h, scale, false);
+        draw_shadow_and_capsule(pixmap, x, y, w, h, scale);
 
         let cx = if is_ai { x + 32.0 * scale } else { x + w * 0.5 };
         for i in -1_i32..=1 {
@@ -572,7 +406,7 @@ fn draw_capsule(
             }
         }
 
-        let text_draw = if is_ai {
+        return if is_ai {
             Some(TextDrawSpec {
                 content: "Polishing".into(),
                 x: x + 56.0 * scale,
@@ -582,18 +416,6 @@ fn draw_capsule(
             })
         } else {
             None
-        };
-
-        return CapsuleLayout {
-            cancel_rect: HitRect::default(),
-            confirm_rect: HitRect::default(),
-            body_rect: HitRect {
-                x0: x,
-                y0: y,
-                x1: x + w,
-                y1: y + h,
-            },
-            text_draw,
         };
     }
 
@@ -615,7 +437,7 @@ fn draw_capsule(
         _ => ch - h - 6.0 * scale,
     };
     let cy = y + h * 0.5;
-    draw_shadow_and_capsule(pixmap, x, y, w, h, scale, false);
+    draw_shadow_and_capsule(pixmap, x, y, w, h, scale);
 
     if let Some(dot) = PathBuilder::from_circle(x + 14.0 * scale, cy, 3.2 * scale) {
         let mut p = Paint::default();
@@ -624,23 +446,13 @@ fn draw_capsule(
         pixmap.fill_path(&dot, &p, FillRule::Winding, Transform::identity(), None);
     }
 
-    CapsuleLayout {
-        cancel_rect: HitRect::default(),
-        confirm_rect: HitRect::default(),
-        body_rect: HitRect {
-            x0: x,
-            y0: y,
-            x1: x + w,
-            y1: y + h,
-        },
-        text_draw: Some(TextDrawSpec {
-            content: fitted,
-            x: x + 23.0 * scale,
-            y: cy,
-            size_px: 12.0 * scale,
-            color: [228, 228, 231],
-        }),
-    }
+    Some(TextDrawSpec {
+        content: fitted,
+        x: x + 23.0 * scale,
+        y: cy,
+        size_px: 12.0 * scale,
+        color: [228, 228, 231],
+    })
 }
 
 fn draw_shadow_and_capsule(
@@ -650,7 +462,6 @@ fn draw_shadow_and_capsule(
     w: f32,
     h: f32,
     scale: f32,
-    hovered: bool,
 ) {
     for (expand, y_off, alpha) in [
         (4.0 * scale, 2.5 * scale, 14),
@@ -679,69 +490,13 @@ fn draw_shadow_and_capsule(
         pixmap.fill_path(&pill, &fill, FillRule::Winding, Transform::identity(), None);
 
         let mut border = Paint::default();
-        border.set_color(Color::from_rgba8(255, 255, 255, if hovered { 52 } else { 34 }));
+        border.set_color(Color::from_rgba8(255, 255, 255, 34));
         border.anti_alias = true;
         pixmap.stroke_path(
             &pill,
             &border,
             &Stroke {
                 width: 1.0 * scale,
-                ..Default::default()
-            },
-            Transform::identity(),
-            None,
-        );
-    }
-}
-
-fn draw_circle_button(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, alpha: u8) {
-    if let Some(circle) = PathBuilder::from_circle(cx, cy, r) {
-        let mut paint = Paint::default();
-        paint.set_color(Color::from_rgba8(255, 255, 255, alpha));
-        paint.anti_alias = true;
-        pixmap.fill_path(&circle, &paint, FillRule::Winding, Transform::identity(), None);
-    }
-}
-
-fn draw_cross_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, arm: f32, scale: f32, bright: bool) {
-    let mut pb = PathBuilder::new();
-    pb.move_to(cx - arm, cy - arm);
-    pb.line_to(cx + arm, cy + arm);
-    pb.move_to(cx + arm, cy - arm);
-    pb.line_to(cx - arm, cy + arm);
-    if let Some(path) = pb.finish() {
-        let mut paint = Paint::default();
-        paint.set_color(Color::from_rgba8(244, 244, 245, if bright { 255 } else { 190 }));
-        paint.anti_alias = true;
-        pixmap.stroke_path(
-            &path,
-            &paint,
-            &Stroke {
-                width: 1.45 * scale,
-                line_cap: LineCap::Round,
-                ..Default::default()
-            },
-            Transform::identity(),
-            None,
-        );
-    }
-}
-
-fn draw_check_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, scale: f32, bright: bool) {
-    let mut pb = PathBuilder::new();
-    pb.move_to(cx - 3.6 * scale, cy + 0.2 * scale);
-    pb.line_to(cx - 1.0 * scale, cy + 2.8 * scale);
-    pb.line_to(cx + 3.8 * scale, cy - 2.6 * scale);
-    if let Some(path) = pb.finish() {
-        let mut paint = Paint::default();
-        paint.set_color(Color::from_rgba8(255, 255, 255, if bright { 255 } else { 220 }));
-        paint.anti_alias = true;
-        pixmap.stroke_path(
-            &path,
-            &paint,
-            &Stroke {
-                width: 1.55 * scale,
-                line_cap: LineCap::Round,
                 ..Default::default()
             },
             Transform::identity(),
@@ -898,25 +653,6 @@ fn compute_dock_pos(work: RECT, pw: i32, ph: i32, edge: BarDockEdge, scale: f32)
     }
 }
 
-fn nearest_edge(win_rect: RECT, work: RECT) -> BarDockEdge {
-    let cx = (win_rect.left + win_rect.right) / 2;
-    let cy = (win_rect.top + win_rect.bottom) / 2;
-    let d_bottom = (work.bottom - cy).abs();
-    let d_top = (cy - work.top).abs();
-    let d_left = (cx - work.left).abs();
-    let d_right = (work.right - cx).abs();
-    let min_d = d_bottom.min(d_top).min(d_left).min(d_right);
-    if min_d == d_top {
-        BarDockEdge::Top
-    } else if min_d == d_left {
-        BarDockEdge::Left
-    } else if min_d == d_right {
-        BarDockEdge::Right
-    } else {
-        BarDockEdge::Bottom
-    }
-}
-
 unsafe fn update_layered_bgra(hwnd: HWND, pw: i32, ph: i32, bgra: &[u8]) {
     unsafe {
         let screen_dc = GetDC(None);
@@ -966,95 +702,8 @@ unsafe fn update_layered_bgra(hwnd: HWND, pw: i32, ph: i32, bgra: &[u8]) {
     }
 }
 
-unsafe fn show_context_menu(hwnd: HWND) {
-    let (vis, paused, dictating) = {
-        let mut guard = lock_interaction();
-        let Some(st) = guard.as_mut() else {
-            return;
-        };
-        st.context_menu_open = true;
-        (st.visibility, st.paused, st.dictating)
-    };
-
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else {
-            return;
-        };
-        let mut cursor = POINT::default();
-        let _ = GetCursorPos(&mut cursor);
-
-        let dict_label = to_wide(if dictating { "Stop Dictation" } else { "Start Dictation" });
-        let open_label = to_wide("Open Murmur");
-        let snooze_label = to_wide("Hide for 1 hour");
-        let while_label = to_wide("Only show while dictating");
-        let dock_label = to_wide("Dock at screen edge");
-        let pause_label = to_wide("Pause Hotkey");
-        let quit_label = to_wide("Quit Murmur");
-
-        let _ = AppendMenuW(menu, MF_STRING, 1, PCWSTR(dict_label.as_ptr()));
-        let _ = AppendMenuW(menu, MF_STRING, 2, PCWSTR(open_label.as_ptr()));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, 3, PCWSTR(snooze_label.as_ptr()));
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING | if vis == BarVisibility::WhileDictating { MF_CHECKED } else { MF_UNCHECKED },
-            4,
-            PCWSTR(while_label.as_ptr()),
-        );
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING | if vis == BarVisibility::AlwaysDock { MF_CHECKED } else { MF_UNCHECKED },
-            5,
-            PCWSTR(dock_label.as_ptr()),
-        );
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING | if paused { MF_CHECKED } else { MF_UNCHECKED },
-            6,
-            PCWSTR(pause_label.as_ptr()),
-        );
-        let _ = AppendMenuW(menu, MF_STRING, 7, PCWSTR(quit_label.as_ptr()));
-
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_BOTTOMALIGN,
-            cursor.x,
-            cursor.y,
-            0,
-            hwnd,
-            None,
-        );
-        let _ = DestroyMenu(menu);
-
-        let action = match cmd.0 {
-            1 => Some(PillAction::ToggleDictation),
-            2 => Some(PillAction::OpenHub),
-            3 => Some(PillAction::SnoozeOneHour),
-            4 => Some(PillAction::SetVisibility(BarVisibility::WhileDictating)),
-            5 => Some(PillAction::SetVisibility(BarVisibility::AlwaysDock)),
-            6 => Some(PillAction::TogglePause),
-            7 => Some(PillAction::Quit),
-            _ => None,
-        };
-        if let Some(st) = lock_interaction().as_mut() {
-            st.context_menu_open = false;
-            if let Some(a) = action {
-                st.actions.push_back(a);
-            }
-        }
-    }
-}
-
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
-}
-
-fn signed_lo_hi(lparam: LPARAM) -> (f32, f32) {
-    let lx = (lparam.0 & 0xFFFF) as i16 as f32;
-    let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-    (lx, ly)
 }
 
 unsafe extern "system" fn pill_wnd_proc(
@@ -1065,147 +714,10 @@ unsafe extern "system" fn pill_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_SETCURSOR => {
-            let over_interactive = {
-                let guard = lock_interaction();
-                guard.as_ref().is_some_and(|st| {
-                    st.hovered
-                        && (st.cancel_rect.contains(st.hover_x, st.hover_y)
-                            || st.confirm_rect.contains(st.hover_x, st.hover_y)
-                            || st.body_rect.contains(st.hover_x, st.hover_y))
-                })
-            };
-            unsafe {
-                let cursor = LoadCursorW(None, if over_interactive { IDC_HAND } else { IDC_ARROW });
-                if let Ok(c) = cursor {
-                    SetCursor(c);
-                }
-            }
-            LRESULT(1)
-        }
-        WM_MOUSEMOVE => {
-            let (lx, ly) = signed_lo_hi(lparam);
-            let drag_move = {
-                let mut guard = lock_interaction();
-                let mut move_to = None;
-                if let Some(st) = guard.as_mut() {
-                    st.hover_x = lx;
-                    st.hover_y = ly;
-                    st.hovered = true;
-                    if !st.tracking_leave {
-                        st.tracking_leave = true;
-                        unsafe {
-                            let mut tme = TRACKMOUSEEVENT {
-                                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                                dwFlags: TME_LEAVE,
-                                hwndTrack: hwnd,
-                                dwHoverTime: 0,
-                            };
-                            let _ = TrackMouseEvent(&mut tme);
-                        }
-                    }
-                    if st.dragging {
-                        let mut cur = POINT::default();
-                        if unsafe { GetCursorPos(&mut cur) }.is_ok() {
-                            let dx = cur.x - st.drag_start_screen.x;
-                            let dy = cur.y - st.drag_start_screen.y;
-                            if dx.abs() >= 4 || dy.abs() >= 4 {
-                                st.moved_during_drag = true;
-                            }
-                            if st.moved_during_drag {
-                                move_to = Some((
-                                    st.win_start_origin.x + dx,
-                                    st.win_start_origin.y + dy,
-                                ));
-                            }
-                        }
-                    }
-                }
-                move_to
-            };
-            if let Some((nx, ny)) = drag_move {
-                unsafe {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        HWND_TOPMOST,
-                        nx,
-                        ny,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
-                }
-            }
-            LRESULT(0)
-        }
-        WM_MOUSELEAVE_MSG => {
-            if let Some(st) = lock_interaction().as_mut() {
-                st.hovered = false;
-                st.tracking_leave = false;
-            }
-            LRESULT(0)
-        }
-        WM_LBUTTONDOWN => {
-            let (lx, ly) = signed_lo_hi(lparam);
-            let mut cur = POINT::default();
-            let mut wr = RECT::default();
-            unsafe {
-                let _ = GetCursorPos(&mut cur);
-                let _ = GetWindowRect(hwnd, &mut wr);
-                SetCapture(hwnd);
-            }
-            if let Some(st) = lock_interaction().as_mut() {
-                st.hover_x = lx;
-                st.hover_y = ly;
-                st.dragging = true;
-                st.moved_during_drag = false;
-                st.drag_start_screen = cur;
-                st.win_start_origin = POINT {
-                    x: wr.left,
-                    y: wr.top,
-                };
-            }
-            LRESULT(0)
-        }
-        WM_LBUTTONUP => {
-            unsafe {
-                let _ = ReleaseCapture();
-            }
-            let (lx, ly) = signed_lo_hi(lparam);
-            let mut wr = RECT::default();
-            let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
-            let (work, _) = active_monitor_work_and_dpi();
-
-            if let Some(st) = lock_interaction().as_mut() {
-                let was_drag = st.dragging && st.moved_during_drag;
-                st.dragging = false;
-                st.moved_during_drag = false;
-                if was_drag {
-                    let edge = nearest_edge(wr, work);
-                    st.dock_edge = edge;
-                    st.actions.push_back(PillAction::DraggedToEdge(edge));
-                } else if st.cancel_rect.contains(lx, ly) {
-                    st.actions.push_back(PillAction::CancelDictation);
-                } else if st.confirm_rect.contains(lx, ly) {
-                    st.actions.push_back(PillAction::ConfirmDictation);
-                } else if st.body_rect.contains(lx, ly) {
-                    st.actions.push_back(PillAction::ToggleDictation);
-                }
-            }
-            LRESULT(0)
-        }
-        WM_RBUTTONUP => {
-            unsafe {
-                show_context_menu(hwnd);
-            }
-            LRESULT(0)
-        }
         WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION => {
-            if wparam.0 != 0
-                && let Some(st) = lock_interaction().as_mut()
-            {
-                st.os_shutdown_requested = true;
+            if wparam.0 != 0 {
+                OS_SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
             }
             LRESULT(0)
         }

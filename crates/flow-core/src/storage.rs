@@ -724,4 +724,16 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn settings_round_trip_persists_hide_tray_icon() {
+        let db = Storage::open_in_memory().unwrap();
+        assert!(!db.load_settings().unwrap().hide_tray_icon);
+        let settings = AppSettings {
+            hide_tray_icon: true,
+            ..Default::default()
+        };
+        db.save_settings(&settings).unwrap();
+        assert!(db.load_settings().unwrap().hide_tray_icon);
+    }
 }

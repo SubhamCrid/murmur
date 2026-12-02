@@ -8,10 +8,8 @@
 | Tap `Right Alt` | Hands-free toggle dictation (in Hybrid or Toggle mode). |
 | Hold / Tap `Right Alt + Space` | Command Mode: rewrites selected text or generates at cursor. |
 | `Esc` *(while listening)* | Cancels dictation and restores audio. |
-| Floating Bar `×` / `✓` / body | Cancel (`×`), confirm (`✓`), or toggle dictation. |
-| Drag Floating Bar | Snaps to `Bottom`, `Top`, `Left`, or `Right` screen edge. |
-| Right-click Floating Bar | Toggle dictation, open dashboard, hide 1 hour, dock mode, pause, or quit. |
-| Right-click Tray Icon | Dictation mode, bar visibility, memory policy, pause, check/restart for updates, or quit. |
+| Floating Bar | Click-through visual indicator (waveform, live preview, and refining status). Configure edge & visibility in **Settings → Floating Bar & Theme**. |
+| Right-click Tray Icon | Dictation mode, bar visibility, memory policy, pause, check/restart for updates, or quit. *(Tray icon can be hidden in **Settings → General**; reopen Murmur via Start Menu or `murmur.exe --ui`.)* |
 
 ---
 

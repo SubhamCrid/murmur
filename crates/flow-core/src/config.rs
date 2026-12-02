@@ -180,6 +180,7 @@ pub struct AppSettings {
     pub exclude_bar_from_capture: bool,
     pub theme: UiTheme,
     pub launch_at_startup: bool,
+    pub hide_tray_icon: bool,
     pub remove_fillers: bool,
     pub resolve_corrections: bool,
     pub smart_boundary_spacing: bool,
@@ -226,6 +227,7 @@ impl Default for AppSettings {
             exclude_bar_from_capture: false,
             theme: UiTheme::System,
             launch_at_startup: false,
+            hide_tray_icon: false,
             remove_fillers: true,
             resolve_corrections: true,
             smart_boundary_spacing: true,
@@ -445,6 +447,18 @@ mod tests {
         assert!(parsed.auto_check_updates);
         assert!(parsed.auto_download_updates);
         assert!(!parsed.onboarding_completed);
+        assert!(!parsed.hide_tray_icon);
+    }
+
+    #[test]
+    fn hide_tray_icon_round_trips_through_json() {
+        let settings = AppSettings {
+            hide_tray_icon: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        let decoded: AppSettings = serde_json::from_str(&json).unwrap();
+        assert!(decoded.hide_tray_icon);
     }
 
     #[test]
