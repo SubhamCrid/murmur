@@ -104,6 +104,10 @@ struct SharedInteraction {
 
 static INTERACTION: Mutex<Option<SharedInteraction>> = Mutex::new(None);
 
+fn lock_interaction() -> std::sync::MutexGuard<'static, Option<SharedInteraction>> {
+    INTERACTION.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub struct FloatingPill {
     hwnd: HWND,
     visible: bool,
@@ -120,7 +124,7 @@ impl FloatingPill {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
-        *INTERACTION.lock().unwrap() = Some(SharedInteraction::default());
+        *lock_interaction() = Some(SharedInteraction::default());
 
         let font = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf")
             .ok()
@@ -194,7 +198,7 @@ impl FloatingPill {
     }
 
     pub fn sync_menu_state(&self, edge: BarDockEdge, vis: BarVisibility, paused: bool, dictating: bool) {
-        if let Some(st) = INTERACTION.lock().unwrap().as_mut() {
+        if let Some(st) = lock_interaction().as_mut() {
             st.dock_edge = edge;
             st.visibility = vis;
             st.paused = paused;
@@ -204,7 +208,7 @@ impl FloatingPill {
 
     pub fn poll_actions(&self) -> Vec<PillAction> {
         let mut out = Vec::new();
-        if let Some(st) = INTERACTION.lock().unwrap().as_mut() {
+        if let Some(st) = lock_interaction().as_mut() {
             while let Some(a) = st.actions.pop_front() {
                 out.push(a);
             }
@@ -213,7 +217,7 @@ impl FloatingPill {
     }
 
     pub fn poll_os_shutdown(&self) -> bool {
-        let guard = INTERACTION.lock().unwrap();
+        let guard = lock_interaction();
         guard.as_ref().is_some_and(|st| st.os_shutdown_requested)
     }
 
@@ -245,7 +249,7 @@ impl FloatingPill {
         }
 
         let (hovered, hover_x, hover_y, is_dragging) = {
-            let st_guard = INTERACTION.lock().unwrap();
+            let st_guard = lock_interaction();
             if let Some(st) = st_guard.as_ref() {
                 (st.hovered, st.hover_x, st.hover_y, st.dragging)
             } else {
@@ -269,7 +273,7 @@ impl FloatingPill {
             hover_y,
         );
 
-        if let Some(st) = INTERACTION.lock().unwrap().as_mut() {
+        if let Some(st) = lock_interaction().as_mut() {
             st.cancel_rect = layout.cancel_rect;
             st.confirm_rect = layout.confirm_rect;
             st.body_rect = layout.body_rect;
@@ -964,7 +968,7 @@ unsafe fn update_layered_bgra(hwnd: HWND, pw: i32, ph: i32, bgra: &[u8]) {
 
 unsafe fn show_context_menu(hwnd: HWND) {
     let (vis, paused, dictating) = {
-        let mut guard = INTERACTION.lock().unwrap();
+        let mut guard = lock_interaction();
         let Some(st) = guard.as_mut() else {
             return;
         };
@@ -1034,7 +1038,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
             7 => Some(PillAction::Quit),
             _ => None,
         };
-        if let Some(st) = INTERACTION.lock().unwrap().as_mut() {
+        if let Some(st) = lock_interaction().as_mut() {
             st.context_menu_open = false;
             if let Some(a) = action {
                 st.actions.push_back(a);
@@ -1063,7 +1067,7 @@ unsafe extern "system" fn pill_wnd_proc(
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_SETCURSOR => {
             let over_interactive = {
-                let guard = INTERACTION.lock().unwrap();
+                let guard = lock_interaction();
                 guard.as_ref().is_some_and(|st| {
                     st.hovered
                         && (st.cancel_rect.contains(st.hover_x, st.hover_y)
@@ -1082,7 +1086,7 @@ unsafe extern "system" fn pill_wnd_proc(
         WM_MOUSEMOVE => {
             let (lx, ly) = signed_lo_hi(lparam);
             let drag_move = {
-                let mut guard = INTERACTION.lock().unwrap();
+                let mut guard = lock_interaction();
                 let mut move_to = None;
                 if let Some(st) = guard.as_mut() {
                     st.hover_x = lx;
@@ -1135,7 +1139,7 @@ unsafe extern "system" fn pill_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSELEAVE_MSG => {
-            if let Some(st) = INTERACTION.lock().unwrap().as_mut() {
+            if let Some(st) = lock_interaction().as_mut() {
                 st.hovered = false;
                 st.tracking_leave = false;
             }
@@ -1150,7 +1154,7 @@ unsafe extern "system" fn pill_wnd_proc(
                 let _ = GetWindowRect(hwnd, &mut wr);
                 SetCapture(hwnd);
             }
-            if let Some(st) = INTERACTION.lock().unwrap().as_mut() {
+            if let Some(st) = lock_interaction().as_mut() {
                 st.hover_x = lx;
                 st.hover_y = ly;
                 st.dragging = true;
@@ -1172,7 +1176,7 @@ unsafe extern "system" fn pill_wnd_proc(
             let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
             let (work, _) = active_monitor_work_and_dpi();
 
-            if let Some(st) = INTERACTION.lock().unwrap().as_mut() {
+            if let Some(st) = lock_interaction().as_mut() {
                 let was_drag = st.dragging && st.moved_during_drag;
                 st.dragging = false;
                 st.moved_during_drag = false;
@@ -1199,7 +1203,7 @@ unsafe extern "system" fn pill_wnd_proc(
         WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION => {
             if wparam.0 != 0
-                && let Some(st) = INTERACTION.lock().unwrap().as_mut()
+                && let Some(st) = lock_interaction().as_mut()
             {
                 st.os_shutdown_requested = true;
             }

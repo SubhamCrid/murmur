@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use audio_capture::CaptureSession;
@@ -31,6 +31,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::pill::{FloatingPill, PillAction, PillMode};
 use crate::tray::{TrayAction, TrayController, TrayVisualState};
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WorkerControl {
@@ -222,12 +226,13 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
     update_worker_metrics(&shared, worker_mgr.as_ref(), &llm_mgr, "Idle");
 
     let mut active_capture: Option<ActiveDictation> = None;
+    let mut active_finish: Option<ActiveFinish> = None;
     let mut last_injection: Option<LastInjection> = None;
     let mut notice_until: Option<Instant> = None;
     let mut last_idle_tick = Instant::now();
 
     let stats_snapshot = {
-        let st = shared.lock().unwrap();
+        let st = lock_unpoisoned(&shared);
         st.storage.get_history_stats().unwrap_or_default()
     };
     let speech_ready = is_valid_model_dir(&settings.resolve_moonshine_model_dir())
@@ -254,7 +259,7 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
         pump_win32_messages();
 
         let (quit, paused, snoozed_until, settings_snap, worker_ctrl, paused_dirty, settings_dirty) = {
-            let mut st = shared.lock().unwrap();
+            let mut st = lock_unpoisoned(&shared);
             if st
                 .bar_snoozed_until
                 .is_some_and(|until| Instant::now() >= until)
@@ -279,21 +284,41 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
         };
 
         if pill.poll_os_shutdown() {
-            shutdown_daemon(&mut ducker, &mut worker_mgr, &mut llm_mgr, None);
+            shutdown_daemon(
+                &mut ducker,
+                &mut active_finish,
+                &mut worker_mgr,
+                &mut llm_mgr,
+                None,
+            );
             return Ok(());
         }
 
-        let install_relaunch = update_runtime.lock().unwrap().pending_apply_relaunch.take();
+        let install_relaunch = lock_unpoisoned(&update_runtime)
+            .pending_apply_relaunch
+            .take();
         if let Some(relaunch) = install_relaunch {
             let staged = find_ready_staged_update_or_snapshot(&update_runtime);
-            shutdown_daemon(&mut ducker, &mut worker_mgr, &mut llm_mgr, staged.map(|(s, v, sha)| (s, v, sha, relaunch)));
+            shutdown_daemon(
+                &mut ducker,
+                &mut active_finish,
+                &mut worker_mgr,
+                &mut llm_mgr,
+                staged.map(|(s, v, sha)| (s, v, sha, relaunch)),
+            );
             return Ok(());
         }
 
         if quit {
             let staged = find_ready_staged_update_or_snapshot(&update_runtime);
             let apply_args = staged.map(|(s, v, sha)| (s, v, sha, RelaunchMode::None));
-            shutdown_daemon(&mut ducker, &mut worker_mgr, &mut llm_mgr, apply_args);
+            shutdown_daemon(
+                &mut ducker,
+                &mut active_finish,
+                &mut worker_mgr,
+                &mut llm_mgr,
+                apply_args,
+            );
             return Ok(());
         }
 
@@ -355,68 +380,70 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
             );
         }
 
-        match worker_ctrl {
-            WorkerControl::Warm => {
-                if let Some(mgr) = worker_mgr.as_mut() {
-                    let _ = mgr.ensure_started(&settings_snap);
+        if active_finish.is_none() {
+            match worker_ctrl {
+                WorkerControl::Warm => {
+                    if let Some(mgr) = worker_mgr.as_mut() {
+                        let _ = mgr.ensure_started(&settings_snap);
+                    }
+                    update_worker_metrics(
+                        &shared,
+                        worker_mgr.as_ref(),
+                        &llm_mgr,
+                        if paused { "Paused" } else { "Idle" },
+                    );
                 }
-                update_worker_metrics(
-                    &shared,
-                    worker_mgr.as_ref(),
-                    &llm_mgr,
-                    if paused { "Paused" } else { "Idle" },
-                );
-            }
-            WorkerControl::Unload => {
-                if let Some(mgr) = worker_mgr.as_mut() {
-                    mgr.terminate();
+                WorkerControl::Unload => {
+                    if let Some(mgr) = worker_mgr.as_mut() {
+                        mgr.terminate();
+                    }
+                    update_worker_metrics(
+                        &shared,
+                        worker_mgr.as_ref(),
+                        &llm_mgr,
+                        if paused { "Paused" } else { "Idle" },
+                    );
                 }
-                update_worker_metrics(
-                    &shared,
-                    worker_mgr.as_ref(),
-                    &llm_mgr,
-                    if paused { "Paused" } else { "Idle" },
-                );
-            }
-            WorkerControl::UnloadAll => {
-                if let Some(mgr) = worker_mgr.as_mut() {
-                    mgr.terminate();
+                WorkerControl::UnloadAll => {
+                    if let Some(mgr) = worker_mgr.as_mut() {
+                        mgr.terminate();
+                    }
+                    llm_mgr.terminate();
+                    update_worker_metrics(
+                        &shared,
+                        worker_mgr.as_ref(),
+                        &llm_mgr,
+                        if paused { "Paused" } else { "Idle" },
+                    );
                 }
-                llm_mgr.terminate();
-                update_worker_metrics(
-                    &shared,
-                    worker_mgr.as_ref(),
-                    &llm_mgr,
-                    if paused { "Paused" } else { "Idle" },
-                );
+                WorkerControl::None => {}
             }
-            WorkerControl::None => {}
         }
 
         for action in tray.as_ref().map(|t| t.poll_actions()).unwrap_or_default() {
             match action {
                 TrayAction::OpenDashboard => launch_ui_process(),
                 TrayAction::SetMode(mode) => {
-                    let mut st = shared.lock().unwrap();
+                    let mut st = lock_unpoisoned(&shared);
                     st.settings.mode = mode;
                     let _ = st.storage.save_settings(&st.settings);
                     st.settings_dirty = true;
                 }
                 TrayAction::SetRamPolicy(ram) => {
-                    let mut st = shared.lock().unwrap();
+                    let mut st = lock_unpoisoned(&shared);
                     st.settings.ram_policy = ram;
                     let _ = st.storage.save_settings(&st.settings);
                     st.settings_dirty = true;
                 }
                 TrayAction::SetBarVisibility(vis) => {
-                    let mut st = shared.lock().unwrap();
+                    let mut st = lock_unpoisoned(&shared);
                     st.settings.bar_visibility = vis;
                     st.bar_snoozed_until = None;
                     let _ = st.storage.save_settings(&st.settings);
                     st.settings_dirty = true;
                 }
                 TrayAction::TogglePause => {
-                    let mut st = shared.lock().unwrap();
+                    let mut st = lock_unpoisoned(&shared);
                     st.paused = !st.paused;
                     st.paused_dirty = true;
                 }
@@ -427,6 +454,7 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
                     let staged = find_ready_staged_update_or_snapshot(&update_runtime);
                     shutdown_daemon(
                         &mut ducker,
+                        &mut active_finish,
                         &mut worker_mgr,
                         &mut llm_mgr,
                         staged.map(|(s, v, sha)| (s, v, sha, RelaunchMode::Daemon)),
@@ -437,6 +465,7 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
                     let staged = find_ready_staged_update_or_snapshot(&update_runtime);
                     shutdown_daemon(
                         &mut ducker,
+                        &mut active_finish,
                         &mut worker_mgr,
                         &mut llm_mgr,
                         staged.map(|(s, v, sha)| (s, v, sha, RelaunchMode::None)),
@@ -448,7 +477,7 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
 
         // Sync tray update menu label when update availability/download changes.
         {
-            let mut rt = update_runtime.lock().unwrap();
+            let mut rt = lock_unpoisoned(&update_runtime);
             if rt.tray_dirty {
                 rt.tray_dirty = false;
                 if let Some(t) = tray.as_mut() {
@@ -463,12 +492,13 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
 
         // Chrome-style idle background update check (~30s after startup, then every 6h with exponential backoff).
         if active_capture.is_none()
+            && active_finish.is_none()
             && !worker_mgr.as_ref().is_some_and(WorkerManager::is_running)
             && !llm_mgr.is_running()
             && settings_snap.auto_check_updates
         {
             let due = {
-                let rt = update_runtime.lock().unwrap();
+                let rt = lock_unpoisoned(&update_runtime);
                 !rt.in_flight && Instant::now() >= rt.next_check_at
             };
             if due {
@@ -496,6 +526,17 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
                             hm.set_dictating(false, false);
                         }
                         pending_events.push(HotkeyEvent::StopDictation);
+                    } else if active_finish.is_some() {
+                        if let Some(hm) = &hotkey_mgr {
+                            hm.set_dictating(false, false);
+                        }
+                        pill.render(
+                            PillMode::Notice,
+                            &[0.0; 12],
+                            "Finishing previous dictation...",
+                            settings_snap.bar_dock_edge,
+                        );
+                        notice_until = Some(Instant::now() + Duration::from_millis(1500));
                     } else {
                         if let Some(hm) = &hotkey_mgr {
                             hm.set_dictating(true, true);
@@ -516,28 +557,28 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
                     pending_events.push(HotkeyEvent::StopDictation);
                 }
                 PillAction::DraggedToEdge(edge) => {
-                    let mut st = shared.lock().unwrap();
+                    let mut st = lock_unpoisoned(&shared);
                     st.settings.bar_dock_edge = edge;
                     let _ = st.storage.save_settings(&st.settings);
                     st.settings_dirty = true;
                 }
                 PillAction::OpenHub => launch_ui_process(),
                 PillAction::SnoozeOneHour => {
-                    let mut st = shared.lock().unwrap();
+                    let mut st = lock_unpoisoned(&shared);
                     st.bar_snoozed_until = Some(Instant::now() + Duration::from_secs(3600));
-                    if active_capture.is_none() {
+                    if active_capture.is_none() && active_finish.is_none() {
                         pill.hide();
                     }
                 }
                 PillAction::SetVisibility(vis) => {
-                    let mut st = shared.lock().unwrap();
+                    let mut st = lock_unpoisoned(&shared);
                     st.settings.bar_visibility = vis;
                     st.bar_snoozed_until = None;
                     let _ = st.storage.save_settings(&st.settings);
                     st.settings_dirty = true;
                 }
                 PillAction::TogglePause => {
-                    let mut st = shared.lock().unwrap();
+                    let mut st = lock_unpoisoned(&shared);
                     st.paused = !st.paused;
                     st.paused_dirty = true;
                 }
@@ -545,6 +586,7 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
                     let staged = find_ready_staged_update_or_snapshot(&update_runtime);
                     shutdown_daemon(
                         &mut ducker,
+                        &mut active_finish,
                         &mut worker_mgr,
                         &mut llm_mgr,
                         staged.map(|(s, v, sha)| (s, v, sha, RelaunchMode::None)),
@@ -562,6 +604,20 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
                         hm.set_dictating(false, false);
                     }
                 }
+                HotkeyEvent::StartDictation | HotkeyEvent::StartCommand
+                    if active_capture.is_none() && active_finish.is_some() =>
+                {
+                    if let Some(hm) = &hotkey_mgr {
+                        hm.set_dictating(false, false);
+                    }
+                    pill.render(
+                        PillMode::Notice,
+                        &[0.0; 12],
+                        "Finishing previous dictation...",
+                        settings_snap.bar_dock_edge,
+                    );
+                    notice_until = Some(Instant::now() + Duration::from_millis(1500));
+                }
                 HotkeyEvent::StartCommand
                     if active_capture
                         .as_ref()
@@ -573,7 +629,7 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
                         cap.command_selection = ctx_provider
                             .read_selected_text()
                             .or_else(|| injector.capture_selection_via_copy());
-                        let edge = shared.lock().unwrap().settings.bar_dock_edge;
+                        let edge = lock_unpoisoned(&shared).settings.bar_dock_edge;
                         update_worker_metrics(&shared, worker_mgr.as_ref(), &llm_mgr, "Command");
                         pill.render(PillMode::CommandListening, &cap.bars, "", edge);
                     }
@@ -583,7 +639,7 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
                 {
                     let is_command = matches!(ev, HotkeyEvent::StartCommand);
                     notice_until = None;
-                    let settings_snap = shared.lock().unwrap().settings.clone();
+                    let settings_snap = lock_unpoisoned(&shared).settings.clone();
                     let speech_ready = is_valid_model_dir(&settings_snap.resolve_moonshine_model_dir())
                         && is_moonshine_runtime_installed(settings_snap.moonshine_lib_dir.as_deref());
                     if !speech_ready {
@@ -717,11 +773,11 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
                         if let Some(mgr) = worker_mgr.as_mut() {
                             let _ = mgr.call(&WorkerRequest::Reset);
                         }
-                        let (settings_snap, snooze) = {
-                            let st = shared.lock().unwrap();
-                            (st.settings.clone(), st.bar_snoozed_until)
+                        let settings_snap = {
+                            let st = lock_unpoisoned(&shared);
+                            st.settings.clone()
                         };
-                        render_idle_pill(&mut pill, &settings_snap, snooze);
+                        render_idle_pill(&mut pill, &settings_snap, lock_unpoisoned(&shared).bar_snoozed_until);
                         if let Some(t) = &tray {
                             t.set_visual_state(TrayVisualState::Idle);
                         }
@@ -737,76 +793,156 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
                         if let Some(sess) = cap.session.as_mut() {
                             sess.drain_into(&mut final_chunk);
                         }
-                        drop(cap.session.take());
+                        let mut payload = cap.into_payload();
                         ducker.restore();
 
-                        let (settings_snap, snooze) = {
-                            let st = shared.lock().unwrap();
-                            (st.settings.clone(), st.bar_snoozed_until)
-                        };
+                        let settings_snap = lock_unpoisoned(&shared).settings.clone();
 
                         if let Some(t) = &tray {
                             t.set_visual_state(TrayVisualState::Refining);
                         }
                         pill.render(
                             PillMode::Refining,
-                            &cap.bars,
+                            &payload.bars,
                             "",
                             settings_snap.bar_dock_edge,
                         );
                         update_worker_metrics(&shared, worker_mgr.as_ref(), &llm_mgr, "Refining");
 
-                        match finish_dictation(
-                            &mut cap,
-                            final_chunk,
-                            &mut worker_mgr,
-                            &mut llm_mgr,
-                            &shared,
-                            &settings_snap,
-                            &ctx_provider,
-                            &injector,
-                            &mut pill,
-                            hotkey_mgr.as_ref().map_or(0, WindowsHotkeyManager::input_seq),
-                            &mut last_injection,
-                        ) {
-                            Ok(None) | Ok(Some(_)) => {
-                                render_idle_pill(&mut pill, &settings_snap, snooze);
+                        let (prog_tx, prog_rx) = std::sync::mpsc::channel();
+                        let (done_tx, done_rx) = std::sync::mpsc::channel();
+                        let bars = payload.bars;
+                        let mut bg_worker_mgr = worker_mgr.take();
+                        let mut bg_llm_mgr = std::mem::take(&mut llm_mgr);
+                        let mut bg_last_inj = last_injection.take();
+                        let bg_shared = Arc::clone(&shared);
+                        let bg_settings = settings_snap.clone();
+                        let bg_input_seq =
+                            hotkey_mgr.as_ref().map_or(0, WindowsHotkeyManager::input_seq);
+
+                        match std::thread::Builder::new()
+                            .name("murmur-finish-dictation".into())
+                            .spawn(move || {
+                                let outcome = finish_dictation(
+                                    &mut payload,
+                                    final_chunk,
+                                    &mut bg_worker_mgr,
+                                    &mut bg_llm_mgr,
+                                    &bg_shared,
+                                    &bg_settings,
+                                    &WindowsContextProvider,
+                                    &WindowsTextInjector,
+                                    &prog_tx,
+                                    bg_input_seq,
+                                    &mut bg_last_inj,
+                                );
+                                let _ = done_tx.send(FinishJobResult {
+                                    worker_mgr: bg_worker_mgr,
+                                    llm_mgr: bg_llm_mgr,
+                                    last_injection: bg_last_inj,
+                                    outcome,
+                                });
+                            }) {
+                            Ok(_) => {
+                                active_finish = Some(ActiveFinish {
+                                    rx: done_rx,
+                                    prog_rx,
+                                    bars,
+                                    ai_stage: false,
+                                    ready_to_inject: false,
+                                });
                             }
                             Err(e) => {
+                                tracing::error!(?e, "failed spawning dictation finish worker");
                                 pill.render(
                                     PillMode::Notice,
                                     &[0.0; 12],
-                                    &e,
+                                    "Failed finishing dictation",
                                     settings_snap.bar_dock_edge,
                                 );
                                 notice_until = Some(Instant::now() + Duration::from_secs(3));
                             }
                         }
-
-                        if let Some(mgr) = worker_mgr.as_mut() {
-                            mgr.on_dictation_finished(&settings_snap);
-                        }
-                        if let Some(t) = &tray {
-                            t.set_visual_state(if paused {
-                                TrayVisualState::Paused
-                            } else {
-                                TrayVisualState::Idle
-                            });
-                        }
-                        update_worker_metrics(
-                            &shared,
-                            worker_mgr.as_ref(),
-                            &llm_mgr,
-                            if paused { "Paused" } else { "Idle" },
-                        );
                     }
                 }
                 _ => {}
             }
         }
 
+        if let Some(af) = active_finish.as_mut() {
+            while let Ok(prog) = af.prog_rx.try_recv() {
+                match prog {
+                    FinishProgress::RefiningAi => {
+                        af.ai_stage = true;
+                        update_worker_metrics(&shared, None, &llm_mgr, "Refining AI");
+                    }
+                    FinishProgress::ReadyToInject(ack_tx) => {
+                        af.ready_to_inject = true;
+                        pill.hide();
+                        let _ = ack_tx.send(());
+                    }
+                }
+            }
+
+            if let Ok(res) = af.rx.try_recv() {
+                worker_mgr = res.worker_mgr;
+                llm_mgr = res.llm_mgr;
+                last_injection = res.last_injection;
+                active_finish = None;
+
+                let (settings_snap, snooze, is_paused) = {
+                    let st = lock_unpoisoned(&shared);
+                    (st.settings.clone(), st.bar_snoozed_until, st.paused)
+                };
+
+                match res.outcome {
+                    Ok(None) | Ok(Some(_)) => {
+                        render_idle_pill(&mut pill, &settings_snap, snooze);
+                    }
+                    Err(e) => {
+                        pill.render(
+                            PillMode::Notice,
+                            &[0.0; 12],
+                            &e,
+                            settings_snap.bar_dock_edge,
+                        );
+                        notice_until = Some(Instant::now() + Duration::from_secs(3));
+                    }
+                }
+
+                if let Some(mgr) = worker_mgr.as_mut() {
+                    mgr.on_dictation_finished(&settings_snap);
+                }
+                if let Some(t) = &tray {
+                    t.set_visual_state(if is_paused {
+                        TrayVisualState::Paused
+                    } else {
+                        TrayVisualState::Idle
+                    });
+                }
+                update_worker_metrics(
+                    &shared,
+                    worker_mgr.as_ref(),
+                    &llm_mgr,
+                    if is_paused { "Paused" } else { "Idle" },
+                );
+            } else if !af.ready_to_inject {
+                let edge = lock_unpoisoned(&shared).settings.bar_dock_edge;
+                pill.render(
+                    if af.ai_stage {
+                        PillMode::RefiningAi
+                    } else {
+                        PillMode::Refining
+                    },
+                    &af.bars,
+                    "",
+                    edge,
+                );
+            }
+        }
+
         if let Some(cap) = active_capture.as_mut() {
-            let settings_snap = shared.lock().unwrap().settings.clone();
+            let settings_snap = lock_unpoisoned(&shared).settings.clone();
 
             if let Some(rx) = cap.warmup_rx.as_ref()
                 && let Ok((mut mgr, res)) = rx.try_recv()
@@ -879,12 +1015,12 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
                 display_text,
                 settings_snap.bar_dock_edge,
             );
-        } else {
+        } else if active_finish.is_none() {
             if let Some(until) = notice_until
                 && Instant::now() >= until
             {
                 let (settings_snap, snooze) = {
-                    let st = shared.lock().unwrap();
+                    let st = lock_unpoisoned(&shared);
                     (st.settings.clone(), st.bar_snoozed_until)
                 };
                 render_idle_pill(&mut pill, &settings_snap, snooze);
@@ -893,7 +1029,7 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
             if last_idle_tick.elapsed() >= Duration::from_secs(5) {
                 last_idle_tick = Instant::now();
                 let (settings_snap, is_paused) = {
-                    let st = shared.lock().unwrap();
+                    let st = lock_unpoisoned(&shared);
                     (st.settings.clone(), st.paused)
                 };
                 if let Some(mgr) = worker_mgr.as_mut() {
@@ -909,8 +1045,8 @@ pub fn run_daemon(background_only: bool) -> Result<(), Box<dyn std::error::Error
             }
         }
 
-        std::thread::sleep(if active_capture.is_some() {
-            Duration::from_millis(28)
+        std::thread::sleep(if active_capture.is_some() || active_finish.is_some() {
+            Duration::from_millis(24)
         } else {
             Duration::from_millis(45)
         });
@@ -956,6 +1092,35 @@ struct ActiveDictation {
     command_selection: Option<String>,
 }
 
+struct DictationPayload {
+    ctx: ActiveContext,
+    started_at: Instant,
+    bars: [f32; 12],
+    fallback_pcm: Vec<f32>,
+    has_speech: bool,
+    stream_ready: bool,
+    warmup_rx: Option<Receiver<(WorkerManager, Result<(), String>)>>,
+    is_command: bool,
+    command_selection: Option<String>,
+}
+
+impl ActiveDictation {
+    fn into_payload(mut self) -> DictationPayload {
+        drop(self.session.take());
+        DictationPayload {
+            ctx: self.ctx,
+            started_at: self.started_at,
+            bars: self.bars,
+            fallback_pcm: self.fallback_pcm,
+            has_speech: self.has_speech,
+            stream_ready: self.stream_ready,
+            warmup_rx: self.warmup_rx,
+            is_command: self.is_command,
+            command_selection: self.command_selection,
+        }
+    }
+}
+
 fn reclaim_warmup(mut cap: ActiveDictation, worker_mgr: &mut Option<WorkerManager>) {
     if let Some(rx) = cap.warmup_rx.take()
         && let Ok((mgr, _)) = rx.recv()
@@ -964,9 +1129,58 @@ fn reclaim_warmup(mut cap: ActiveDictation, worker_mgr: &mut Option<WorkerManage
     }
 }
 
+enum FinishProgress {
+    RefiningAi,
+    ReadyToInject(SyncSender<()>),
+}
+
+struct FinishJobResult {
+    worker_mgr: Option<WorkerManager>,
+    llm_mgr: LlmWorkerManager,
+    last_injection: Option<LastInjection>,
+    outcome: Result<Option<String>, String>,
+}
+
+struct ActiveFinish {
+    rx: Receiver<FinishJobResult>,
+    prog_rx: Receiver<FinishProgress>,
+    bars: [f32; 12],
+    ai_stage: bool,
+    ready_to_inject: bool,
+}
+
+fn reclaim_active_finish(
+    active_finish: &mut Option<ActiveFinish>,
+    worker_mgr: &mut Option<WorkerManager>,
+    llm_mgr: &mut LlmWorkerManager,
+    last_injection: &mut Option<LastInjection>,
+) {
+    let Some(af) = active_finish.take() else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        while let Ok(prog) = af.prog_rx.try_recv() {
+            if let FinishProgress::ReadyToInject(ack_tx) = prog {
+                let _ = ack_tx.send(());
+            }
+        }
+        if let Ok(res) = af.rx.try_recv() {
+            *worker_mgr = res.worker_mgr;
+            *llm_mgr = res.llm_mgr;
+            *last_injection = res.last_injection;
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish_dictation(
-    cap: &mut ActiveDictation,
+    cap: &mut DictationPayload,
     final_chunk: Vec<f32>,
     worker_mgr: &mut Option<WorkerManager>,
     llm_mgr: &mut LlmWorkerManager,
@@ -974,7 +1188,7 @@ fn finish_dictation(
     settings: &AppSettings,
     ctx_provider: &WindowsContextProvider,
     injector: &WindowsTextInjector,
-    pill: &mut FloatingPill,
+    prog_tx: &std::sync::mpsc::Sender<FinishProgress>,
     input_seq: u64,
     last_injection: &mut Option<LastInjection>,
 ) -> Result<Option<String>, String> {
@@ -1053,7 +1267,7 @@ fn finish_dictation(
     }
 
     let (dict, snippets, rules) = {
-        let st = shared.lock().unwrap();
+        let st = lock_unpoisoned(shared);
         (
             st.storage.list_dictionary().unwrap_or_default(),
             st.storage.list_snippets().unwrap_or_default(),
@@ -1068,7 +1282,7 @@ fn finish_dictation(
         {
             fast
         } else if let Some(model_id) = settings.active_ready_llm() {
-            pill.render(PillMode::RefiningAi, &cap.bars, "", settings.bar_dock_edge);
+            let _ = prog_tx.send(FinishProgress::RefiningAi);
             if settings.enforce_300mb_cap
                 && (settings.moonshine_arch != MoonshineArch::TinyStreaming
                     || !model_id.supports_coresident_with_tiny())
@@ -1097,7 +1311,7 @@ fn finish_dictation(
                 _ => false,
             };
         if run_ai && let Some(model_id) = settings.active_ready_llm() {
-            pill.render(PillMode::RefiningAi, &cap.bars, "", settings.bar_dock_edge);
+            let _ = prog_tx.send(FinishProgress::RefiningAi);
             if settings.enforce_300mb_cap
                 && (settings.moonshine_arch != MoonshineArch::TinyStreaming
                     || !model_id.supports_coresident_with_tiny())
@@ -1129,7 +1343,10 @@ fn finish_dictation(
         return Ok(None);
     }
 
-    pill.hide();
+    let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(0);
+    if prog_tx.send(FinishProgress::ReadyToInject(ack_tx)).is_ok() {
+        let _ = ack_rx.recv_timeout(Duration::from_millis(80));
+    }
     let hwnd = ctx_provider.foreground_window_id();
     let text_to_inject = if cap.command_selection.is_some() {
         // Replacing highlighted selection directly: do not prepend boundary space.
@@ -1163,7 +1380,7 @@ fn finish_dictation(
 
     let total_ms = total_timer.elapsed().as_millis() as i64;
     {
-        let st = shared.lock().unwrap();
+        let st = lock_unpoisoned(shared);
         let _ = st.storage.add_history(
             &cap.ctx.process_name,
             &cap.ctx.window_title,
@@ -1180,7 +1397,7 @@ fn finish_dictation(
 }
 
 fn load_keywords(shared: &Arc<Mutex<SharedDaemonState>>) -> Vec<String> {
-    let st = shared.lock().unwrap();
+    let st = lock_unpoisoned(shared);
     st.storage
         .list_dictionary()
         .unwrap_or_default()
@@ -1196,7 +1413,7 @@ fn update_worker_metrics(
     llm: &LlmWorkerManager,
     label: &str,
 ) {
-    let mut st = shared.lock().unwrap();
+    let mut st = lock_unpoisoned(shared);
     st.state_label = label.to_string();
     st.worker_running = mgr.is_some_and(WorkerManager::is_running);
     st.worker_pid = mgr.and_then(WorkerManager::worker_pid);
@@ -1205,7 +1422,7 @@ fn update_worker_metrics(
 }
 
 fn handle_ipc(shared: &Arc<Mutex<SharedDaemonState>>, req: IpcRequest) -> IpcResponse {
-    let mut st = shared.lock().unwrap();
+    let mut st = lock_unpoisoned(shared);
     match req {
         IpcRequest::Ping => {
             if st.quit_requested {
@@ -1230,7 +1447,7 @@ fn handle_ipc(shared: &Arc<Mutex<SharedDaemonState>>, req: IpcRequest) -> IpcRes
             let active_model_ready = is_valid_model_dir(&st.settings.resolve_moonshine_model_dir());
             let active_llm_ready = st.settings.active_ready_llm().is_some();
             let update_ready_version = {
-                let rt = st.update_runtime.lock().unwrap();
+                let rt = lock_unpoisoned(&st.update_runtime);
                 (rt.snapshot.status == UpdateStatus::Downloaded)
                     .then(|| rt.snapshot.available_version.clone())
                     .flatten()
@@ -1398,38 +1615,26 @@ fn handle_ipc(shared: &Arc<Mutex<SharedDaemonState>>, req: IpcRequest) -> IpcRes
             Err(e) => IpcResponse::Err(e.to_string()),
         },
         IpcRequest::GetUpdateState => {
-            let snap = st.update_runtime.lock().unwrap().snapshot.clone();
+            let snap = lock_unpoisoned(&st.update_runtime).snapshot.clone();
             IpcResponse::UpdateState(snap)
         }
         IpcRequest::CheckForUpdates => {
             let auto_dl = st.settings.auto_download_updates;
             drop(st);
             trigger_background_update_check(shared, auto_dl, true);
-            let snap = shared
-                .lock()
-                .unwrap()
-                .update_runtime
-                .lock()
-                .unwrap()
-                .snapshot
-                .clone();
+            let runtime_arc = Arc::clone(&lock_unpoisoned(shared).update_runtime);
+            let snap = lock_unpoisoned(&runtime_arc).snapshot.clone();
             IpcResponse::UpdateState(snap)
         }
         IpcRequest::DownloadUpdate => {
             drop(st);
             trigger_background_update_download(shared);
-            let snap = shared
-                .lock()
-                .unwrap()
-                .update_runtime
-                .lock()
-                .unwrap()
-                .snapshot
-                .clone();
+            let runtime_arc = Arc::clone(&lock_unpoisoned(shared).update_runtime);
+            let snap = lock_unpoisoned(&runtime_arc).snapshot.clone();
             IpcResponse::UpdateState(snap)
         }
         IpcRequest::InstallUpdate { relaunch_ui } => {
-            let mut rt = st.update_runtime.lock().unwrap();
+            let mut rt = lock_unpoisoned(&st.update_runtime);
             rt.pending_apply_relaunch = Some(if relaunch_ui {
                 RelaunchMode::DaemonAndUi
             } else {
@@ -1443,11 +1648,14 @@ fn handle_ipc(shared: &Arc<Mutex<SharedDaemonState>>, req: IpcRequest) -> IpcRes
 
 fn shutdown_daemon(
     ducker: &mut Box<dyn MediaDucker>,
+    active_finish: &mut Option<ActiveFinish>,
     worker_mgr: &mut Option<WorkerManager>,
     llm_mgr: &mut LlmWorkerManager,
     apply_update: Option<(PathBuf, String, Option<String>, RelaunchMode)>,
 ) {
     ducker.restore();
+    let mut ignored_inj = None;
+    reclaim_active_finish(active_finish, worker_mgr, llm_mgr, &mut ignored_inj);
     if !matches!(apply_update, Some((_, _, _, RelaunchMode::DaemonAndUi))) {
         flow_core::pipe_win::close_existing_ui_windows();
     }
@@ -1471,7 +1679,7 @@ fn shutdown_daemon(
 fn find_ready_staged_update_or_snapshot(
     update_runtime: &Arc<Mutex<UpdateRuntime>>,
 ) -> Option<(PathBuf, String, Option<String>)> {
-    let rt = update_runtime.lock().unwrap();
+    let rt = lock_unpoisoned(update_runtime);
     if rt.snapshot.status == UpdateStatus::Downloaded
         && let (Some(staged), Some(ver)) = (&rt.snapshot.staged_path, &rt.snapshot.available_version)
         && staged.is_file()
@@ -1492,11 +1700,11 @@ fn trigger_background_update_check(
     manual: bool,
 ) {
     let runtime = {
-        let st = shared.lock().unwrap();
+        let st = lock_unpoisoned(shared);
         Arc::clone(&st.update_runtime)
     };
     {
-        let mut rt = runtime.lock().unwrap();
+        let mut rt = lock_unpoisoned(&runtime);
         if rt.in_flight {
             return;
         }
@@ -1517,7 +1725,7 @@ fn trigger_background_update_check(
                     let remote = SemVer::parse(&manifest.version).ok();
                     let journal = UpdateJournal::load();
                     let skipped = {
-                        let mut st = shared_bg.lock().unwrap();
+                        let mut st = lock_unpoisoned(&shared_bg);
                         st.settings.last_update_check_unix = Some(checked_at);
                         let _ = st.storage.save_settings(&st.settings);
                         st.settings.skipped_update_version.clone()
@@ -1532,7 +1740,7 @@ fn trigger_background_update_check(
                             || skipped.as_deref() != Some(manifest.version.as_str()));
 
                     if !is_newer {
-                        let mut rt = runtime.lock().unwrap();
+                        let mut rt = lock_unpoisoned(&runtime);
                         rt.in_flight = false;
                         rt.backoff_secs = 300;
                         rt.next_check_at = Instant::now() + Duration::from_secs(6 * 3600);
@@ -1545,7 +1753,7 @@ fn trigger_background_update_check(
 
                     let should_download = auto_download;
                     {
-                        let mut rt = runtime.lock().unwrap();
+                        let mut rt = lock_unpoisoned(&runtime);
                         rt.latest_manifest = Some(manifest.clone());
                         rt.backoff_secs = 300;
                         rt.next_check_at = Instant::now() + Duration::from_secs(6 * 3600);
@@ -1573,7 +1781,7 @@ fn trigger_background_update_check(
                     run_download_into_runtime(&runtime, &manifest);
                 }
                 Err(err) => {
-                    let mut rt = runtime.lock().unwrap();
+                    let mut rt = lock_unpoisoned(&runtime);
                     rt.in_flight = false;
                     let delay = rt.backoff_secs;
                     rt.backoff_secs = (rt.backoff_secs * 2).min(6 * 3600);
@@ -1594,11 +1802,11 @@ fn trigger_background_update_check(
 
 fn trigger_background_update_download(shared: &Arc<Mutex<SharedDaemonState>>) {
     let runtime = {
-        let st = shared.lock().unwrap();
+        let st = lock_unpoisoned(shared);
         Arc::clone(&st.update_runtime)
     };
     let manifest = {
-        let mut rt = runtime.lock().unwrap();
+        let mut rt = lock_unpoisoned(&runtime);
         if rt.in_flight {
             return;
         }
@@ -1620,13 +1828,13 @@ fn trigger_background_update_download(shared: &Arc<Mutex<SharedDaemonState>>) {
 fn run_download_into_runtime(runtime: &Arc<Mutex<UpdateRuntime>>, manifest: &ReleaseManifest) {
     let cancel = Arc::new(AtomicBool::new(false));
     {
-        let mut rt = runtime.lock().unwrap();
+        let mut rt = lock_unpoisoned(runtime);
         rt.cancel = Some(Arc::clone(&cancel));
     }
 
     let rt_prog = Arc::clone(runtime);
     let outcome = download_update_binary(manifest, &cancel, move |p| {
-        let mut rt = rt_prog.lock().unwrap();
+        let mut rt = lock_unpoisoned(&rt_prog);
         rt.snapshot.status = UpdateStatus::Downloading;
         rt.snapshot.downloaded_bytes = p.downloaded_bytes;
         rt.snapshot.total_bytes = p.total_bytes;
@@ -1634,7 +1842,7 @@ fn run_download_into_runtime(runtime: &Arc<Mutex<UpdateRuntime>>, manifest: &Rel
         rt.snapshot.speed_mbps = p.speed_mbps;
     });
 
-    let mut rt = runtime.lock().unwrap();
+    let mut rt = lock_unpoisoned(runtime);
     rt.in_flight = false;
     rt.cancel = None;
     match outcome {
